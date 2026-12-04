@@ -35,6 +35,7 @@ import { inboxKeyBearer, inboxKeyPrefix, legacyAddressOperations, productName } 
 import { claimMxHost, followMxJob, receivingIssueSchema } from '../domains/hosted.js';
 import { rememberHostRemoval } from '../domains/claims.js';
 import { addHost, enableHosted, listHosts, planReceiving, receiveInTransaction, removeHost, updateHost } from '../domains/receiving/hosts.js';
+import { checkCloudflareMx, cloudflareDomainReadiness, ensureCloudflareMailboxRegion, expectedCloudflareMx, isSelfHostedCloudflare } from '../domains/cloudflare.js';
 
 const security: Record<string, string[]>[] = [{ bearerAuth: [] }, { dashboardSession: [] }, { secureDashboardSession: [] }];
 const loadMailboxSesv2 = lazyModule(() => import('@aws-sdk/client-sesv2'));
@@ -187,9 +188,10 @@ async function domainViews(c: Ctx, rows: (typeof domains.$inferSelect)[]) {
     const region=state?.region ?? (mxHost && c.env.config.mxInbound ? c.env.config.mxInbound.region : shared?'us-east-2':row.region);
     // The domain's other hosts: subdomains self-hosted, any host hosted.
     const others = all.filter(item => item.domainId === row.id && item.id !== state?.id && (c.env.config.multiTenant || item.parentId === own?.id) && !hostRemoved(item.status)).length;
-    return { id: row.id, name: host, region, status: state?.status ?? setup?.status ?? 'off' as const, dns: [expectedMx(host, region, mxHost)], mx: state?.mx ?? null, lastError: state?.lastError ?? (setup?.status === 'failed' ? setupError(setup) : null),
+    const cfMail = isSelfHostedCloudflare(c.env);
+    return { id: row.id, name: host, region, status: state?.status ?? setup?.status ?? 'off' as const, dns: [cfMail ? expectedCloudflareMx(host) : expectedMx(host, region, mxHost)], mx: state?.mx ?? null, lastError: state?.lastError ?? (setup?.status === 'failed' ? setupError(setup) : null),
       enabledAt: isoTime(state?.enabledAt), checkedAt: isoTime(state?.checkedAt), catchAll: state?.catchAll ?? 'store' as const, addressCount: counts.find(item => item.domainId === state?.id)?.count ?? 0,
-      subdomains: { enabled: own?.acceptSubdomains ?? false, count: others, dns: [expectedMx(`*.${row.name}`, region, mxHost)] } };
+      subdomains: { enabled: own?.acceptSubdomains ?? false, count: others, dns: [cfMail ? expectedCloudflareMx(`*.${row.name}`) : expectedMx(`*.${row.name}`, region, mxHost)] } };
   });
 }
 /** Hosted: whether a domain's claim is verified (it may receive once its MX is live), for createInboundAddress's answer. */
@@ -206,8 +208,9 @@ async function operationDomain(c: Ctx, domainId: string) {
 async function subdomainViews(runtime: Runtime, domain: typeof domains.$inferSelect, parent: typeof mailboxDomains.$inferSelect, rows: (typeof mailboxDomains.$inferSelect)[]) {
   const counts = rows.length ? await runtime.db.select({ domainId: mailboxes.domainId, count: sql<number>`count(*)::int` }).from(mailboxes).where(inArray(mailboxes.domainId, rows.map(row => row.id))).groupBy(mailboxes.domainId) : [];
   const mxHost = await claimMxHost(runtime, domain.workspaceId, domain.id);
+  const cfMail = isSelfHostedCloudflare(runtime);
   return rows.map(row => ({ id: row.id, name: row.receivingHost ?? row.name, parentDomainId: domain.id, parentName: domain.name, status: hostRemoved(row.status) ? 'disabled' as const : 'active' as const, metadata: row.metadata,
-    dns: [expectedMx(row.receivingHost ?? row.name, parent.region, mxHost)], mx: row.mx ?? null, catchAll: row.catchAll, addressCount: counts.find(item => item.domainId === row.id)?.count ?? 0, createdAt: isoTime(row.createdAt)!, updatedAt: isoTime(row.updatedAt)! }));
+    dns: [cfMail ? expectedCloudflareMx(row.receivingHost ?? row.name) : expectedMx(row.receivingHost ?? row.name, parent.region, mxHost)], mx: row.mx ?? null, catchAll: row.catchAll, addressCount: counts.find(item => item.domainId === row.id)?.count ?? 0, createdAt: isoTime(row.createdAt)!, updatedAt: isoTime(row.updatedAt)! }));
 }
 /** A Nightmail domain and its own receiving row, which its other hosts hang off. Self-hosted, that row must be receiving. */
 async function receivingParent(c: Ctx, domainId: string) {
@@ -310,7 +313,9 @@ function registerReceivingDomains(app: App) {
       if (!hosts.some(h => h.name === view!.name)) countOwnMxCheck(mx, mxHost);
       return c.json({ ...view!, mx, hosts }, 200);
     }
-    const mx = await checkMx(row.name, row.region, null);
+    const cfMail = isSelfHostedCloudflare(c.env);
+    if (cfMail) await ensureCloudflareMailboxRegion(c.env, row.workspaceId, row.region);
+    const mx = cfMail ? await checkCloudflareMx(row.name) : await checkMx(row.name, row.region, null);
     await saveMailboxMx(c.env.db,row.workspaceId,row.id,mx);
     const [view] = await domainViews(c, [row]);
     const hostRows = await listHosts(c, row);
@@ -324,6 +329,22 @@ function registerReceivingDomains(app: App) {
     c.env = await withRegionSettings(c.env, value.workspaceId);
     if (c.env.config.multiTenant) { await enableHosted(c, row, input.force); return c.json((await domainViews(c,[row]))[0]!,202); }
     if (!c.env.config.regions.includes(row.region)) throw new ApiError(422, 'REGION_NOT_CONFIGURED', 'Enable the domain’s SES region first.');
+    if (isSelfHostedCloudflare(c.env)) {
+      const mx = await checkCloudflareMx(row.name);
+      if (mx.state === 'error' && !input.force) throw new ApiError(503, 'MX_LOOKUP_FAILED', 'Could not verify the current MX records. Retry before enabling receiving.', undefined, true);
+      if (mxBlocksEnable(mx) && !input.force) throw new ApiError(409, 'MX_CONFLICT', `${mx.message} Retry with force=true to continue anyway.`);
+      const targetStatus = mx.state === 'active' || input.force ? 'active' as const : 'waiting_for_mx' as const;
+      await c.env.db.transaction(async tx => {
+        await ensureCloudflareMailboxRegion(c.env, value.workspaceId, row.region, tx);
+        const [current] = await tx.select().from(mailboxDomains).where(and(eq(mailboxDomains.workspaceId, value.workspaceId), eq(mailboxDomains.domainId, row.id), isNull(mailboxDomains.parentId))).for('update');
+        const now = new Date().toISOString();
+        if (!current) await tx.insert(mailboxDomains).values({ id: id('mdom'), workspaceId: value.workspaceId, domainId: row.id, name: row.name, region: row.region, status: targetStatus, catchAll: input.catchAll, mx, checkedAt: mx.checkedAt, enabledAt: now });
+        else await tx.update(mailboxDomains).set({ status: targetStatus, lastError: null, catchAll: input.catchAll ?? current.catchAll, mx, checkedAt: mx.checkedAt, enabledAt: current.enabledAt ?? now, updatedAt: now }).where(eq(mailboxDomains.id, current.id));
+        await recordAudit(tx, c, { action: 'inbound_domain.enable', workspaceId: value.workspaceId, target: { type: 'domain', id: row.id }, before: current ? { status: current.status } : undefined, after: { name: row.name, catchAll: input.catchAll, force: input.force, mx: mx.state, provider: 'cloudflare' } });
+      });
+      log('info', { code: 'MAILBOX_DOMAIN_ENABLED_CLOUDFLARE', region: row.region, mx: mx.state, status: targetStatus });
+      return c.json((await domainViews(c, [row]))[0]!, 202);
+    }
     const { GetEmailIdentityCommand } = await loadMailboxSesv2();
     const identity = await (await getSes(c.env, row.region)).send(new GetEmailIdentityCommand({ EmailIdentity: row.name })).catch((error: unknown) => {
       if (error instanceof ModuleLoadError) throw error;
@@ -351,9 +372,10 @@ function registerReceivingDomains(app: App) {
       const parents = await tx.select().from(mailboxDomains).where(and(eq(mailboxDomains.workspaceId, value.workspaceId),
         eq(mailboxDomains.domainId, row.id), isNull(mailboxDomains.parentId), inArray(mailboxDomains.status, selfHostedFrom('disabling')))).orderBy(asc(mailboxDomains.id)).for('update');
       if (parents.length) {
-        await tx.update(mailboxDomains).set({ status: 'disabling', updatedAt: new Date().toISOString() }).where(inArray(mailboxDomains.id, parents.map(parent => parent.id)));
+        const cfMail = isSelfHostedCloudflare(c.env);
+        await tx.update(mailboxDomains).set({ status: cfMail ? 'disabled' : 'disabling', updatedAt: new Date().toISOString() }).where(inArray(mailboxDomains.id, parents.map(parent => parent.id)));
         for (const parent of parents) await rememberHostRemoval(tx, value.workspaceId, parent, hostEnabled(parent.status));
-        await queueReconcile(tx, value.workspaceId, row.region);
+        if (!cfMail) await queueReconcile(tx, value.workspaceId, row.region);
         await recordAudit(tx, c, { action: 'inbound_domain.disable', workspaceId: value.workspaceId, target: { type: 'domain', id: row.id }, before: { name: row.name } });
       }
     });
@@ -369,7 +391,7 @@ function registerReceivingDomains(app: App) {
         .orderBy(sql`${mailboxDomains.parentId} IS NOT NULL`, asc(mailboxDomains.createdAt), asc(mailboxDomains.id)).for('update'));
       if (!before) return [];
       const saved = await tx.update(mailboxDomains).set({ catchAll: input.catchAll, ...(input.acceptSubdomains !== undefined ? { acceptSubdomains: input.acceptSubdomains } : {}), updatedAt: new Date().toISOString() }).where(eq(mailboxDomains.id, before.id)).returning({ id: mailboxDomains.id });
-      if (input.acceptSubdomains !== undefined && input.acceptSubdomains !== before.acceptSubdomains) await queueReconcile(tx, value.workspaceId, before.region);
+      if (input.acceptSubdomains !== undefined && input.acceptSubdomains !== before.acceptSubdomains && !isSelfHostedCloudflare(c.env)) await queueReconcile(tx, value.workspaceId, before.region);
       await recordAudit(tx, c, { action: 'inbound_domain.update', workspaceId: value.workspaceId, target: { type: 'domain', id: row.id }, details: { fields: Object.keys(input) },
         before: { catchAll: input.catchAll !== undefined ? before.catchAll : undefined, acceptSubdomains: input.acceptSubdomains !== undefined ? before.acceptSubdomains : undefined }, after: input });
       return saved;
@@ -547,6 +569,13 @@ function registerAddresses(app: App) {
       if (!c.env.config.multiTenant && found) {
       const domain = found;
       c.env = await withRegionSettings(c.env, value.workspaceId);
+      if (isSelfHostedCloudflare(c.env)) {
+        const [pubRow] = await c.env.db.select().from(domains).where(and(eq(domains.workspaceId, value.workspaceId), eq(domains.name, publicHost), eq(domains.region, domain.region)));
+        if (!pubRow) throw new ApiError(409, 'PUBLIC_DOMAIN_NOT_VERIFIED', `Add and verify ${publicHost} in this workspace first.`, 'publicAddress');
+        const pubReady = await cloudflareDomainReadiness(c.env, value.workspaceId, pubRow, 'read');
+        if (!pubReady.verified) throw new ApiError(409, 'PUBLIC_DOMAIN_NOT_VERIFIED', `${publicHost} is not verified for Cloudflare Email Sending.`, 'publicAddress');
+        if (pubReady.dkimStatus !== 'SUCCESS') throw new ApiError(409, 'PUBLIC_DOMAIN_DKIM_NOT_READY', `Publish and verify DKIM signing for ${publicHost}.`, 'publicAddress');
+      } else {
       const { GetEmailIdentityCommand } = await loadMailboxSesv2();
       const identity = await (await getSes(c.env, domain.region)).send(new GetEmailIdentityCommand({ EmailIdentity: publicHost })).catch((error: unknown) => {
         if (error instanceof ModuleLoadError) throw error;
@@ -555,6 +584,7 @@ function registerAddresses(app: App) {
       });
       if (identity.VerifiedForSendingStatus !== true) throw new ApiError(409, 'PUBLIC_DOMAIN_NOT_VERIFIED', `${publicHost} is not verified for sending in ${domain.region}.`, 'publicAddress');
       if (identity.DkimAttributes?.SigningEnabled !== true || identity.DkimAttributes.Status !== 'SUCCESS') throw new ApiError(409, 'PUBLIC_DOMAIN_DKIM_NOT_READY', `Enable and verify DKIM signing for ${publicHost} in ${domain.region}.`, 'publicAddress');
+      }
       }
     }
     // A failure inside this transaction rolled all of it back: its Idempotency-Key is released for a retry.
@@ -586,7 +616,7 @@ function registerAddresses(app: App) {
     if (runnable) try { await c.env.wake?.(runnable,'webhook'); } catch { /* durable */ }
     if (claimQueued) try { await c.env.wake?.(1); } catch { /* durable */ }
     // Until its host routes mail here, the answer says which MX record to publish (and whether this call turned receiving on).
-    const receiving = domain.status === 'active' ? undefined : { domainId: domain.domainId, host, turnedOn, status: domain.status, verified: c.env.config.multiTenant ? await domainVerified(c, domain.domainId) : true, dns: [expectedMx(host, domain.region, await claimMxHost(c.env, scope.workspaceId, domain.domainId))] };
+    const receiving = domain.status === 'active' ? undefined : { domainId: domain.domainId, host, turnedOn, status: domain.status, verified: c.env.config.multiTenant ? await domainVerified(c, domain.domainId) : true, dns: [isSelfHostedCloudflare(c.env) ? expectedCloudflareMx(host) : expectedMx(host, domain.region, await claimMxHost(c.env, scope.workspaceId, domain.domainId))] };
     // A forward that emailed its recipient queued that email: the job runner takes it now.
     if (forward && !forward.verified) c.get('actor').wakeJobs = 1;
     const forwardView = forward ? { ...await endpointView(c.env, scope.workspaceId, endpointRowOf(forward)), confirmation: forward.verified ? 'skipped' as const : 'emailed' as const } : undefined;
@@ -809,7 +839,7 @@ export function registerMailbox(app: App) {
     const to = body.to ?? computed.to, cc = body.cc ?? computed.cc;
     if (body.expectedRecipients) assertInboundRecipients(body.expectedRecipients, { to, cc, bcc: body.bcc });
     assertReplyable(original, to, body.allowAutomated);
-    const parentId = await replyParentId(db, original);
+    const parentId = await replyParentId(db, original, c.env.config.mailProvider);
     const quote = body.quote ? quoted(original) : null;
     return {
       // For the workspace itself a persistent inbox replies as an address does, to any recipient (store.ts replyOnlyInbox).
