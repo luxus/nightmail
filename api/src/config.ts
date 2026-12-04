@@ -418,6 +418,9 @@ export function loadConfig(input: Record<string, unknown>, devWorker = isDevWork
   const logSettings = [v.CF_OBSERVABILITY_TOKEN, v.CF_OBSERVABILITY_ACCOUNT_ID, v.CF_OBSERVABILITY_SCRIPT];
   if (logSettings.some(Boolean) && !logSettings.every(Boolean)) disabled('supportLogs');
   if (Boolean(v.ACCOUNT_CLIENT_ID) !== Boolean(v.ACCOUNT_CLIENT_PRIVATE_KEY)) throw new ApiError(503,'CONFIG_INVALID','Set both ACCOUNT_CLIENT_ID and ACCOUNT_CLIENT_PRIVATE_KEY.');
+  if (v.MULTI_TENANT === 'true' && v.MAIL_PROVIDER === 'cloudflare') {
+    throw new ApiError(503, 'CONFIG_INVALID', 'MAIL_PROVIDER=cloudflare is supported for self-hosted (MULTI_TENANT=false) installations only.');
+  }
   // Hosted sign-in and MCP accept only the account service's own methods (METHOD_ACR). A missing, empty or misspelled
   // value must stop the installation instead of silently accepting every authentication method.
   const requiredAcr = v.ACCOUNT_REQUIRED_ACR ? [...new Set(v.ACCOUNT_REQUIRED_ACR.split(' '))] : undefined;

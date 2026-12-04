@@ -68735,3 +68735,921 @@ describe('Senders: sends at once on Hosted', { skip: !FIXTURE_DATABASE_URL && 'n
     }
   });
 });
+
+describe('Cloudflare Email Service', () => {
+  const cfAccountId = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+  const cfApiToken = 'cf_email_test_token_fixture_only';
+  const cfInboundKey = 'cf_inbound_hmac_fixture_key_0123456789abcdef';
+  const dkimValue = 'v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC7fixtureCloudflareEmailDkimKeyMaterial0123456789ABCDEF==';
+
+  function memoryObjects() {
+    const map = new Map<string, { body: Uint8Array; contentType: string; uploaded: Date }>();
+    const storage: import('./src/core/types.js').Storage = {
+      cacheScope: {},
+      async put(key, body, contentType) { map.set(key, { body: new Uint8Array(body), contentType, uploaded: new Date() }); },
+      async get(key) { const hit = map.get(key); return hit ? { body: hit.body, contentType: hit.contentType } : null; },
+      async delete(key) { map.delete(key); },
+      async list(prefix) {
+        const objects = [...map.entries()].filter(([k]) => k.startsWith(prefix)).map(([key, v]) => ({ key, uploaded: v.uploaded }));
+        return { objects, cursor: undefined };
+      },
+    };
+    return { map, storage };
+  }
+
+  function dohResponse(name: string, type: string, domain: string) {
+    const q = name.replace(/\.$/, '').toLowerCase();
+    const answer = (rrType: number, data: string) => Response.json({ Status: 0, Answer: [{ name: q, type: rrType, data }] });
+    if ((type === 'TXT' || type === '16') && q === domain) {
+      return answer(16, '"v=spf1 include:_spf.mx.cloudflare.net ~all"');
+    }
+    if ((type === 'TXT' || type === '16') && q === `cf-bounce.${domain}`) {
+      return answer(16, '"v=spf1 include:_spf.mx.cloudflare.net ~all"');
+    }
+    if ((type === 'TXT' || type === '16') && q === `cf-bounce._domainkey.${domain}`) {
+      return answer(16, `"${dkimValue}"`);
+    }
+    if ((type === 'TXT' || type === '16') && q === `_dmarc.${domain}`) {
+      return answer(16, '"v=DMARC1; p=quarantine"');
+    }
+    if ((type === 'MX' || type === '15') && (q === domain || q.endsWith(`.${domain}`))) {
+      return answer(15, '10 route1.mx.cloudflare.net.');
+    }
+    return Response.json({ Status: 3, Answer: [] });
+  }
+
+  async function withCloudflareWorkspace(
+    t: TestContext,
+    overrides: Record<string, string | undefined>,
+    scenario: (ctx: {
+      wid: string;
+      db: pg.Client;
+      runtime: import('./src/core/types.js').Runtime;
+      objects: Map<string, { body: Uint8Array; contentType: string; uploaded: Date }>;
+      app: ReturnType<typeof import('./src/app.js').createApp>;
+      adminKey: string;
+      api: (method: string, path: string, body?: unknown, headers?: Record<string, string>, bearer?: string) => Promise<Reply>;
+    }) => Promise<void>,
+  ) {
+    const [{ createApp }, { loadConfig }, { drizzle }, { ensureRegionSettings }] = await Promise.all([
+      import('./src/app.js'),
+      import('./src/config.js'),
+      import('drizzle-orm/node-postgres'),
+      import('./src/ses/region-state.js'),
+    ]);
+    const db = await fixtureDatabase(t);
+    const wid = unique('cf-workspace');
+    const { map: objects, storage } = memoryObjects();
+    const config = loadConfig({
+      PUBLIC_URL: PUBLIC_ORIGIN,
+      BANE_ROOT_SECRET: AUTH_SECRET,
+      ACCOUNT_ISSUER: process.env.ACCOUNT_ISSUER,
+      ACCOUNT_CLIENT_ID: 'fixture',
+      ACCOUNT_CLIENT_PRIVATE_KEY: 'unused-by-session-fixture',
+      AUTH_ALLOWED_SUBJECTS: AUTH_SUBJECT,
+      DEFAULT_SES_REGION: REGION,
+      ENABLE_LIVE_SES: 'false',
+      MAIL_PROVIDER: 'cloudflare',
+      CLOUDFLARE_ACCOUNT_ID: cfAccountId,
+      CLOUDFLARE_EMAIL_API_TOKEN: cfApiToken,
+      DISPATCH_BULK_SEND: 'on',
+      ...overrides,
+    });
+    config.workspaceId = wid;
+    const app = createApp();
+    const adminSecret = 'nm_' + randomBytes(32).toString('hex');
+    secrets.add(adminSecret);
+
+    await db.query('INSERT INTO workspaces (id, name, slug, postal_address) VALUES ($1, $1, $1, $2)', [wid, FIXTURE_POSTAL_ADDRESS]);
+    await db.query('INSERT INTO operation_settings (workspace_id, name, postal_address) VALUES ($1, $1, $2)', [wid, wid, FIXTURE_POSTAL_ADDRESS]);
+    await db.query(
+      'INSERT INTO api_keys(id, workspace_id, name, hash, prefix, permissions, domains) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb)',
+      [unique('cfkey'), wid, 'Cloudflare Admin', createHash('sha256').update(adminSecret).digest('hex'), adminSecret.slice(0, 11), JSON.stringify(['read', 'send', 'manage']), '[]'],
+    );
+    cleanup(t, async () => {
+      for (const table of [
+        'mailbox_webhook_deliveries', 'mailbox_events', 'inbox_entries', 'inbox_folders', 'inbox_state',
+        'mailbox_messages', 'mailbox_threads', 'mail_attachments', 'mail_message_ids', 'mail_unrouted',
+        'mail_candidate_uploads', 'mail_messages', 'mail_threads', 'mail_receipts', 'mailbox_keys',
+        'mailbox_addresses', 'mailboxes', 'mail_routing_versions', 'mailbox_domains', 'mailbox_regions',
+        'sending_attachment_links', 'sending_attachments', 'sending_email_events', 'sending_emails',
+        'sending_review_recipients', 'sending_campaign_reviews', 'sending_campaign_tallies', 'sending_campaigns',
+        'audience_list_members', 'audience_consent_audit', 'audience_list_counts', 'audience_contacts', 'audience_lists',
+        'sending_idempotency', 'ses_regions', 'ses_installation_settings', 'sending_region_limits',
+        'operation_domains', 'api_keys', 'jobs', 'operation_settings',
+      ]) {
+        await db.query(`DELETE FROM ${table} WHERE workspace_id = $1`, [wid]).catch(() => {});
+      }
+      await db.query('DELETE FROM workspaces WHERE id = $1', [wid]).catch(() => {});
+    });
+
+    const runtime: import('./src/core/types.js').Runtime = {
+      config,
+      db: drizzle(db),
+      storage,
+      snsCertificateState: new SnsCertificateState(),
+    };
+    await ensureRegionSettings(runtime.db, runtime.config);
+
+    const api = (method: string, path: string, body?: unknown, headers: Record<string, string> = {}, bearer = adminSecret) =>
+      http(method, path, bearer, body, headers, 10_000, PUBLIC_ORIGIN, req => Promise.resolve(app.fetch(req, runtime)));
+
+    await scenario({ wid, db, runtime, objects, app, adminKey: adminSecret, api });
+  }
+
+  test('configuration precedence and GET /v1/me preserve SES and simulated defaults while reporting live Cloudflare', async t => {
+    const [{ loadConfig }, { activeMailProvider, isSimulatedSes, isCloudflareLive, assertCloudflareConfigured }, { queueStartupDiscovery }] = await Promise.all([
+      import('./src/config.js'),
+      import('./src/core/ses.js'),
+      import('./src/ses/regions.js'),
+    ]);
+    const base = { PUBLIC_URL: PUBLIC_ORIGIN, BANE_ROOT_SECRET: AUTH_SECRET };
+
+    // 1. Default remains SES + simulated when ENABLE_LIVE_SES=false, and activeMailProvider='ses' when live SES is configured.
+    const sesDefault = loadConfig({ ...base, ENABLE_LIVE_SES: 'false' });
+    assert.equal(sesDefault.mailProvider, 'ses');
+    assert.equal(sesDefault.liveEnabled, false);
+    assert.equal(isSimulatedSes({ config: sesDefault }), true);
+    assert.equal(activeMailProvider({ config: sesDefault }), 'simulated');
+    const sesLive = loadConfig({ ...base, ENABLE_LIVE_SES: 'true', AWS_ACCESS_KEY_ID: 'AKIAIOSFODNN7EXAMPLE', AWS_SECRET_ACCESS_KEY: 'fixture-secret' });
+    assert.equal(activeMailProvider({ config: sesLive }), 'ses');
+
+    // 2. MAIL_PROVIDER=cloudflare with ENABLE_LIVE_SES=false and no Cloudflare credentials/binding stays simulated.
+    const cfSim = loadConfig({ ...base, MAIL_PROVIDER: 'cloudflare', ENABLE_LIVE_SES: 'false' });
+    assert.equal(cfSim.mailProvider, 'cloudflare');
+    assert.equal(cfSim.dispatch.bulk, false);
+    assert.equal(isSimulatedSes({ config: cfSim }), true);
+    assert.equal(activeMailProvider({ config: cfSim }), 'simulated');
+    assert.equal(isCloudflareLive({ config: cfSim }), false);
+
+    // 3. Explicit Cloudflare REST credentials or Workers EMAIL binding enables live Cloudflare and forces bulk off.
+    const cfRest = loadConfig({
+      ...base,
+      MAIL_PROVIDER: 'cloudflare',
+      ENABLE_LIVE_SES: 'false',
+      CLOUDFLARE_ACCOUNT_ID: cfAccountId,
+      CLOUDFLARE_EMAIL_API_TOKEN: cfApiToken,
+      DISPATCH_BULK_SEND: 'on',
+    });
+    assert.equal(cfRest.mailProvider, 'cloudflare');
+    assert.equal(cfRest.dispatch.bulk, false);
+    assert.equal(activeMailProvider({ config: cfRest }), 'cloudflare');
+    assert.equal(isCloudflareLive({ config: cfRest }), true);
+    assert.equal(isSimulatedSes({ config: cfRest }), false);
+    assert.doesNotThrow(() => assertCloudflareConfigured({ config: cfRest }));
+
+    const cfWorkerBinding = loadConfig({ ...base, MAIL_PROVIDER: 'cloudflare' });
+    assert.equal(isCloudflareLive({ config: cfWorkerBinding, cloudflareEmail: { send: async () => ({ messageId: 'm1' }) } }), true);
+    assert.equal(activeMailProvider({ config: cfWorkerBinding, cloudflareEmail: { send: async () => ({ messageId: 'm1' }) } }), 'cloudflare');
+
+    // 4. Missing credentials and missing binding under live Cloudflare fail closed with 503 CLOUDFLARE_EMAIL_NOT_CONFIGURED.
+    const cfMissing = loadConfig({ ...base, MAIL_PROVIDER: 'cloudflare', ENABLE_LIVE_SES: 'true' });
+    assert.equal(isSimulatedSes({ config: cfMissing }), false);
+    assert.throws(() => assertCloudflareConfigured({ config: cfMissing }), (err: any) => err.status === 503 && err.code === 'CLOUDFLARE_EMAIL_NOT_CONFIGURED');
+
+    // 5. Invalid provider values, short secrets, bad account IDs, or MULTI_TENANT=true + cloudflare fail closed at startup.
+    for (const invalid of [
+      { MAIL_PROVIDER: 'postmark' },
+      { MAIL_PROVIDER: 'cloudflare', CLOUDFLARE_ACCOUNT_ID: 'not-32-hex' },
+      { MAIL_PROVIDER: 'cloudflare', CLOUDFLARE_INBOUND_SECRET: 'too-short' },
+      { MAIL_PROVIDER: 'cloudflare', MULTI_TENANT: 'true', ACCOUNT_REQUIRED_ACR: 'urn:anomaly:acr:google' },
+    ]) {
+      assert.throws(() => loadConfig({ ...base, ...invalid }), { code: 'CONFIG_INVALID' }, JSON.stringify(invalid));
+    }
+
+    // 6. GET /v1/me reports mailProvider='simulated' on simulated server and mailProvider='cloudflare' on live Cloudflare runtime,
+    // and startup SES discovery is skipped under MAIL_PROVIDER=cloudflare.
+    const defaultMe = ok(await http('GET', '/v1/me', MANAGER));
+    assert.equal(defaultMe.mailProvider, 'simulated');
+    assert.equal(defaultMe.simulated, true);
+
+    await withCloudflareWorkspace(t, {}, async ({ db, runtime, app, wid }) => {
+      const session = await sessionFixture(t);
+      await db.query('INSERT INTO workspace_members(id, user_id, workspace_id, role) VALUES ($1, $2, $3, $4)', [randomUUID(), session.userId, wid, 'owner']);
+      const meReply = await http('GET', '/v1/me', undefined, undefined, { cookie: session.cookie, origin: PUBLIC_ORIGIN, 'x-nightmail-workspace': wid }, 5_000, PUBLIC_ORIGIN, req => Promise.resolve(app.fetch(req, runtime)));
+      const me = ok(meReply);
+      assert.equal(me.mailProvider, 'cloudflare');
+      assert.equal(me.simulated, false);
+      assert.equal(await queueStartupDiscovery(runtime), 0, 'Startup AWS SES discovery must not queue jobs when MAIL_PROVIDER=cloudflare.');
+    });
+  });
+
+  test('outbound Workers send_email binding and REST API map attachments, reply headers, throttling, rejections and ambiguous failures with exact-once semantics', async t => {
+    const [{ runDispatcher }, { initialGate }, { drain }] = await Promise.all([
+      import('./src/sending/dispatcher.js'),
+      import('./src/sending/quota.js'),
+      import('./src/dispatch.js'),
+    ]);
+
+    await withCloudflareWorkspace(t, {}, async ({ db, runtime, api }) => {
+      const domain = `cf-send-${randomUUID().slice(0, 8)}.example.com`;
+      type RestCapture = { url: string; auth: string | null; body: Json };
+      const restCalls: RestCapture[] = [];
+      let nextRestResponse: (() => Promise<Response>) | null = null;
+
+      t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        const rawUrl = input instanceof Request ? input.url : String(input);
+        const u = new URL(rawUrl);
+        if (u.hostname === 'cloudflare-dns.com' || u.hostname === 'dns.google') {
+          return dohResponse(u.searchParams.get('name') ?? '', u.searchParams.get('type') ?? 'TXT', domain);
+        }
+        if (u.origin === 'https://api.cloudflare.com' && u.pathname.endsWith('/email/sending/subdomains')) {
+          assert.equal(new Headers(init?.headers).get('authorization'), `Bearer ${cfApiToken}`);
+          return Response.json({
+            success: true,
+            result: [{ name: domain, status: 'active', enabled: true, dns_records: [{ name: `cf-bounce._domainkey.${domain}`, content: dkimValue }] }],
+          });
+        }
+        if (u.origin === 'https://api.cloudflare.com' && (u.pathname.endsWith('/email/sending/send') || u.pathname.endsWith('/email/sending/send_raw'))) {
+          restCalls.push({
+            url: u.pathname,
+            auth: new Headers(init?.headers).get('authorization'),
+            body: JSON.parse(String(init?.body ?? '{}')),
+          });
+          if (nextRestResponse) return await nextRestResponse();
+          return Response.json({ success: true, result: { message_id: `cf-rest-${restCalls.length}@${domain}` } });
+        }
+        throw new Error(`Unexpected external fetch in Cloudflare outbound test: ${rawUrl}`);
+      });
+
+      // Onboard and verify domain without AWS credentials.
+      const created = ok(await api('POST', '/v1/domains', { name: domain }), 201);
+      assert.equal(created.name, domain);
+      const verified = ok(await api('POST', `/v1/domains/${created.id}/verify`));
+      assert.deepEqual([verified.verified, verified.sending, verified.receiving, verified.dkimStatus], [true, 'verified', 'verified', 'SUCCESS']);
+
+      // Upload a standard attachment and an inline CID attachment.
+      const txtBytes = Buffer.from('Order receipt #42\n');
+      const att = ok(await api('POST', '/v1/attachments', {
+        filename: 'receipt.txt',
+        contentType: 'text/plain',
+        disposition: 'attachment',
+        content: txtBytes.toString('base64'),
+      }), 201);
+
+      const png1x1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+      const inlineAtt = ok(await api('POST', '/v1/attachments', {
+        filename: 'logo.png',
+        contentType: 'image/png',
+        disposition: 'inline',
+        contentId: 'logo@cf.example',
+        content: png1x1.toString('base64'),
+      }), 201);
+
+      // 1. Workers send_email binding mode (preferred when runtime.cloudflareEmail is present).
+      const workerCalls: unknown[] = [];
+      const workerBehavior: ((msg: unknown) => Promise<{ messageId: string }>) = async () => ({ messageId: `<cf-worker-1@${domain}>` });
+      runtime.cloudflareEmail = {
+        async send(msg: unknown) {
+          workerCalls.push(msg);
+          return await workerBehavior(msg);
+        },
+      };
+
+      const workerQueued = ok(await api('POST', '/v1/emails/send', {
+        from: `billing@${domain}`,
+        fromName: 'Acme Billing',
+        to: ['alice@example.net'],
+        cc: ['cc@example.net'],
+        bcc: ['bcc@example.net'],
+        replyTo: ['support@example.net'],
+        subject: 'Your receipt',
+        text: 'Attached is your receipt.',
+        html: '<p>Attached is your receipt.</p>',
+        attachments: [att.id],
+        headers: [
+          { name: 'In-Reply-To', value: '<orig-1@example.net>' },
+          { name: 'References', value: '<root-0@example.net> <orig-1@example.net>' },
+          { name: 'X-Order-Id', value: 'ord_42' },
+        ],
+      }), 202);
+      assert.equal(workerQueued.simulated, false);
+
+      const report1 = await runDispatcher(runtime, { region: REGION, gate: initialGate(), lanes: 1 });
+      assert.equal(report1.sent, 1);
+      assert.equal(workerCalls.length, 1);
+      const wPayload = workerCalls[0] as Json;
+      assert.deepEqual(wPayload.from, { email: `billing@${domain}`, name: 'Acme Billing' });
+      assert.deepEqual(wPayload.to, ['alice@example.net']);
+      assert.deepEqual(wPayload.cc, ['cc@example.net']);
+      assert.deepEqual(wPayload.bcc, ['bcc@example.net']);
+      assert.equal(wPayload.replyTo, 'support@example.net');
+      assert.equal(wPayload.headers['In-Reply-To'], '<orig-1@example.net>');
+      assert.equal(wPayload.headers['References'], '<root-0@example.net> <orig-1@example.net>');
+      assert.equal(wPayload.headers['X-Order-Id'], 'ord_42');
+      assert.deepEqual(wPayload.attachments, [{
+        filename: 'receipt.txt',
+        type: 'text/plain',
+        disposition: 'attachment',
+        content: txtBytes.toString('base64'),
+      }]);
+      const workerSent = ok(await api('GET', `/v1/emails/${workerQueued.id}`));
+      assert.equal(workerSent.status, 'sent');
+      assert.equal(workerSent.providerId, `<cf-worker-1@${domain}>`);
+
+      // 2. Node / Docker HTTP REST API mode (when runtime.cloudflareEmail is absent) via drain().
+      delete runtime.cloudflareEmail;
+      const restQueued = ok(await api('POST', '/v1/emails/send', {
+        from: `billing@${domain}`,
+        fromName: 'Acme Billing',
+        to: ['bob@example.net'],
+        replyTo: ['help@example.net'],
+        subject: 'REST receipt',
+        text: 'Delivered over Cloudflare REST API.',
+        attachments: [att.id],
+        headers: [{ name: 'In-Reply-To', value: '<orig-2@example.net>' }],
+      }), 202);
+
+      await drain(runtime, 10, 1, 5_000, new Map(), false);
+      assert.equal(restCalls.length, 1);
+      assert.equal(restCalls[0]!.url, `/client/v4/accounts/${cfAccountId}/email/sending/send`);
+      assert.equal(restCalls[0]!.auth, `Bearer ${cfApiToken}`);
+      // Verify REST field-name differences vs Workers binding: from.address & snake_case reply_to.
+      assert.deepEqual(restCalls[0]!.body.from, { address: `billing@${domain}`, name: 'Acme Billing' });
+      assert.equal(restCalls[0]!.body.reply_to, 'help@example.net');
+      assert.equal(restCalls[0]!.body.headers['In-Reply-To'], '<orig-2@example.net>');
+      assert.equal(restCalls[0]!.body.attachments[0].filename, 'receipt.txt');
+      assert.equal(ok(await api('GET', `/v1/emails/${restQueued.id}`)).status, 'sent');
+
+      // 3. Inline CID attachment falls back cleanly to /send_raw so Content-ID is preserved on the wire.
+      const inlineQueued = ok(await api('POST', '/v1/emails/send', {
+        from: `billing@${domain}`,
+        to: ['carol@example.net'],
+        subject: 'Inline logo',
+        html: '<p><img src="cid:logo@cf.example" alt="Logo">Receipt ready.</p>',
+        text: 'Receipt ready.',
+        attachments: [inlineAtt.id],
+      }), 202);
+      await runDispatcher(runtime, { region: REGION, gate: initialGate(), lanes: 1 });
+      assert.equal(restCalls.at(-1)!.url, `/client/v4/accounts/${cfAccountId}/email/sending/send_raw`);
+      assert.deepEqual(restCalls.at(-1)!.body.recipients, ['carol@example.net']);
+      assert.match(restCalls.at(-1)!.body.mime_message, /Content-ID: <logo@cf\.example>/i);
+      assert.equal(ok(await api('GET', `/v1/emails/${inlineQueued.id}`)).status, 'sent');
+
+      // 4. Exact-once error mapping:
+      // 4a. HTTP 429 rate-limit -> provider_throttled (stays queued with backoff, then succeeds once lease expires).
+      nextRestResponse = async () => Response.json(
+        { success: false, errors: [{ code: 10004, message: 'rate_limit_exceeded' }] },
+        { status: 429 },
+      );
+      const throttledQueued = ok(await api('POST', '/v1/emails/send', {
+        from: `billing@${domain}`,
+        to: ['throttle@example.net'],
+        subject: 'Throttled',
+        text: 'Retry after throttle.',
+      }), 202);
+      const throttleReport = await runDispatcher(runtime, { region: REGION, gate: initialGate(), lanes: 1 });
+      assert.equal(throttleReport.sent, 0);
+      const [throttledRow] = (await db.query('SELECT status, lease_until > now() AS backed_off FROM sending_emails WHERE id = $1', [throttledQueued.id])).rows;
+      assert.deepEqual(throttledRow, { status: 'queued', backed_off: true });
+
+      nextRestResponse = null;
+      await db.query("UPDATE sending_emails SET lease_until = now() - interval '1 second' WHERE id = $1", [throttledQueued.id]);
+      assert.equal((await runDispatcher(runtime, { region: REGION, gate: initialGate(), lanes: 1 })).sent, 1);
+      assert.equal(ok(await api('GET', `/v1/emails/${throttledQueued.id}`)).status, 'sent');
+
+      // 4b. Deterministic 4xx -> rejected (terminal).
+      nextRestResponse = async () => Response.json(
+        { success: false, errors: [{ code: 10201, message: 'domain_not_verified' }] },
+        { status: 422 },
+      );
+      const rejectedQueued = ok(await api('POST', '/v1/emails/send', {
+        from: `billing@${domain}`,
+        to: ['reject@example.net'],
+        subject: 'Rejected',
+        text: 'Deterministic 4xx.',
+      }), 202);
+      await runDispatcher(runtime, { region: REGION, gate: initialGate(), lanes: 1 });
+      assert.equal(ok(await api('GET', `/v1/emails/${rejectedQueued.id}`)).status, 'rejected');
+
+      // 4c. Ambiguous 5xx, timeout/AbortError, 200 missing message_id, and Workers E_INTERNAL_SERVER_ERROR -> acceptance_unknown (never replayed!).
+      const ambiguousFailures: Array<[string, () => Promise<Response>, boolean?]> = [
+        ['502 bad gateway', async () => new Response('Bad Gateway', { status: 502 })],
+        ['network timeout', async () => { throw new DOMException('The operation was aborted', 'AbortError'); }],
+        ['200 missing message_id', async () => Response.json({ success: true, result: {} })],
+        ['worker internal error', async () => Response.json({}), true],
+      ];
+      for (const [label, responder, useWorker] of ambiguousFailures) {
+        if (useWorker) {
+          runtime.cloudflareEmail = {
+            async send() {
+              throw Object.assign(new Error('Cloudflare internal error'), { code: 'E_INTERNAL_SERVER_ERROR' });
+            },
+          };
+        } else {
+          delete runtime.cloudflareEmail;
+          nextRestResponse = responder;
+        }
+        const q = ok(await api('POST', '/v1/emails/send', {
+          from: `billing@${domain}`,
+          to: [`ambiguous-${randomUUID().slice(0, 6)}@example.net`],
+          subject: `Ambiguous ${label}`,
+          text: 'Must never auto-replay.',
+        }), 202);
+        await runDispatcher(runtime, { region: REGION, gate: initialGate(), lanes: 1 });
+        const [row] = (await db.query('SELECT status, error_code FROM sending_emails WHERE id = $1', [q.id])).rows;
+        assert.equal(row.status, 'acceptance_unknown', label);
+
+        // Second dispatcher pass must NOT replay an acceptance_unknown message.
+        let replayed = false;
+        delete runtime.cloudflareEmail;
+        nextRestResponse = async () => { replayed = true; return Response.json({ success: true, result: { message_id: 'replayed' } }); };
+        await runDispatcher(runtime, { region: REGION, gate: initialGate(), lanes: 1 });
+        assert.equal(replayed, false, `${label} must never be replayed`);
+      }
+    });
+  });
+
+  test('transactional-only guardrails reject marketing, bulk and campaign dispatches with 422 CLOUDFLARE_TRANSACTIONAL_ONLY', async t => {
+    await withCloudflareWorkspace(t, {}, async ({ wid, db, runtime, api }) => {
+      assert.equal(runtime.config.dispatch.bulk, false, 'DISPATCH_BULK_SEND must be ignored when MAIL_PROVIDER=cloudflare.');
+      const domain = `cf-policy-${randomUUID().slice(0, 8)}.example.com`;
+      t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
+        const u = new URL(input instanceof Request ? input.url : String(input));
+        if (u.hostname === 'cloudflare-dns.com' || u.hostname === 'dns.google') {
+          return dohResponse(u.searchParams.get('name') ?? '', u.searchParams.get('type') ?? 'TXT', domain);
+        }
+        if (u.origin === 'https://api.cloudflare.com' && u.pathname.endsWith('/email/sending/subdomains')) {
+          return Response.json({ success: true, result: [{ name: domain, status: 'active', enabled: true }] });
+        }
+        throw new Error(`Unexpected external fetch: ${u.href}`);
+      });
+
+      const created = ok(await api('POST', '/v1/domains', { name: domain }), 201);
+      ok(await api('POST', `/v1/domains/${created.id}/verify`));
+
+      // 1. Direct marketing email rejected with 422 CLOUDFLARE_TRANSACTIONAL_ONLY.
+      error(await api('POST', '/v1/emails/send', {
+        from: `news@${domain}`,
+        to: ['reader@example.net'],
+        kind: 'marketing',
+        subject: 'Spring Promo',
+        text: 'Buy now.',
+      }), 422, 'CLOUDFLARE_TRANSACTIONAL_ONLY');
+
+      // 2. Transactional-labeled send carrying bulk headers or 10+ recipients rejected with 422 CLOUDFLARE_TRANSACTIONAL_ONLY.
+      error(await api('POST', '/v1/emails/send', {
+        from: `news@${domain}`,
+        to: ['reader@example.net'],
+        kind: 'transactional',
+        subject: 'Disguised Blast',
+        text: 'Bulk header present.',
+        headers: [{ name: 'Precedence', value: 'bulk' }],
+      }), 422, 'CLOUDFLARE_TRANSACTIONAL_ONLY');
+
+      error(await api('POST', '/v1/emails/send', {
+        from: `news@${domain}`,
+        to: Array.from({ length: 10 }, (_, i) => `recipient-${i}@example.net`),
+        kind: 'transactional',
+        subject: 'Ten recipients',
+        text: 'Fanout blast.',
+      }), 422, 'CLOUDFLARE_TRANSACTIONAL_ONLY');
+
+      // 3. Batch endpoint rejects marketing or 10 identical copies, while allowing distinct 1-to-1 transactional messages.
+      error(await api('POST', '/v1/emails/batch', {
+        emails: [
+          { from: `hello@${domain}`, to: 'one@example.net', kind: 'transactional', subject: 'Receipt 1', text: 'Order 1' },
+          { from: `hello@${domain}`, to: 'two@example.net', kind: 'marketing', subject: 'Promo', text: 'Sale' },
+        ],
+      }), 422, 'CLOUDFLARE_TRANSACTIONAL_ONLY');
+
+      const validBatch = ok(await api('POST', '/v1/emails/batch', {
+        emails: [
+          { from: `hello@${domain}`, to: 'one@example.net', kind: 'transactional', subject: 'Receipt #101', text: 'Order #101' },
+          { from: `hello@${domain}`, to: 'two@example.net', kind: 'transactional', subject: 'Receipt #102', text: 'Order #102' },
+        ],
+      }), 202);
+      assert.equal(validBatch.data.length, 2);
+      await db.query("UPDATE sending_emails SET status = 'canceled' WHERE workspace_id = $1", [wid]);
+
+      // 4. Campaign send and schedule fail closed with 422 CLOUDFLARE_TRANSACTIONAL_ONLY.
+      const list = ok(await api('POST', '/v1/lists', { name: 'Subscribers' }), 201);
+      await db.query(
+        "INSERT INTO audience_contacts(id, workspace_id, email, marketing_consent) VALUES ($1, $2, 'sub@example.net', 'subscribed')",
+        ['con_' + randomUUID().replaceAll('-', ''), wid],
+      );
+      await db.query(
+        'INSERT INTO audience_list_members(workspace_id, list_id, contact_id) SELECT workspace_id, $2, id FROM audience_contacts WHERE workspace_id = $1',
+        [wid, list.id],
+      );
+      const campaign = ok(await api('POST', '/v1/campaigns', {
+        name: 'Blocked Cloudflare Campaign',
+        from: `news@${domain}`,
+        subject: 'Newsletter',
+        html: '<p>Hello subscribers.</p>',
+        audience: { listId: list.id },
+      }), 201);
+
+      error(await api('POST', `/v1/campaigns/${campaign.id}/send`, { revision: campaign.revision }), 422, 'CLOUDFLARE_TRANSACTIONAL_ONLY');
+      error(await api('POST', `/v1/campaigns/${campaign.id}/schedule`, {
+        revision: campaign.revision,
+        scheduledAt: new Date(Date.now() + 3_600_000).toISOString(),
+      }), 422, 'CLOUDFLARE_TRANSACTIONAL_ONLY');
+    });
+  });
+
+  test('inbound Cloudflare Email Routing Worker email() handler buffers single-use MIME stream, scrubs Bcc, delivers to persistent inbox + MCP, and replies via Cloudflare Email Sending', async t => {
+    const { registerHooks } = await import('node:module');
+    registerHooks({
+      resolve(specifier, context, nextResolve) {
+        if (specifier === 'cloudflare:workers') {
+          return {
+            shortCircuit: true,
+            url: 'data:text/javascript,export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } } export class WorkerEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }',
+          };
+        }
+        return nextResolve(specifier, context);
+      },
+    });
+    const [{ default: worker }, { runDispatcher }, { initialGate }, { syncOutboundMessages, archiveSentMessage }] = await Promise.all([
+      import('./src/worker.js'),
+      import('./src/sending/dispatcher.js'),
+      import('./src/sending/quota.js'),
+      import('./src/mailbox/send.js'),
+    ]);
+
+    await withCloudflareWorkspace(t, {}, async ({ wid, db, runtime, objects, app, api }) => {
+      const domain = `cf-inbox-${randomUUID().slice(0, 8)}.example.com`;
+      t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
+        const u = new URL(input instanceof Request ? input.url : String(input));
+        if (u.hostname === 'cloudflare-dns.com' || u.hostname === 'dns.google') {
+          return dohResponse(u.searchParams.get('name') ?? '', u.searchParams.get('type') ?? 'TXT', domain);
+        }
+        if (u.origin === 'https://api.cloudflare.com' && u.pathname.endsWith('/email/sending/subdomains')) {
+          return Response.json({ success: true, result: [{ name: domain, status: 'active', enabled: true }] });
+        }
+        throw new Error(`Unexpected fetch: ${u.href}`);
+      });
+
+      // 1. Add domain, verify, enable inbound receiving, and create a persistent agent inbox with send enabled + scoped inbox key.
+      const dom = ok(await api('POST', '/v1/domains', { name: domain }), 201);
+      ok(await api('POST', `/v1/domains/${dom.id}/verify`));
+      const enabled = ok(await api('POST', `/v1/inbound/domains/${dom.id}/enable`, {}), 202);
+      assert.equal(enabled.status, 'active');
+
+      const inbox = ok(await api('POST', '/v1/inboxes', {
+        type: 'persistent',
+        domain,
+        localPart: 'agent',
+        name: 'Support Agent',
+        send: { enabled: true },
+        credential: { name: 'Agent Inbox Key', permissions: ['read', 'modify', 'send'] },
+      }), 201);
+      assert.equal(inbox.address, `agent@${domain}`);
+      const inboxKey = inbox.credential.secret as string;
+      secrets.add(inboxKey);
+
+      // 2. Build an R2-shaped in-memory bucket for Worker env.MAIL + env.ATTACHMENTS so worker.email() runs end-to-end!
+      const r2Store = new Map<string, Uint8Array>();
+      const fakeR2 = {
+        async put(key: string, value: Uint8Array | ReadableStream<Uint8Array> | ArrayBuffer | string) {
+          const bytes = value instanceof Uint8Array
+            ? new Uint8Array(value)
+            : value instanceof ArrayBuffer
+              ? new Uint8Array(value)
+              : typeof value === 'string'
+                ? new TextEncoder().encode(value)
+                : new Uint8Array(await new Response(value).arrayBuffer());
+          r2Store.set(key, bytes);
+          objects.set(key, { body: bytes, contentType: 'application/octet-stream', uploaded: new Date() });
+          return {};
+        },
+        async get(key: string, opts?: { range?: { offset: number; length: number } }) {
+          const hit = r2Store.get(key);
+          if (!hit) return null;
+          const slice = opts?.range ? hit.subarray(opts.range.offset, opts.range.offset + opts.range.length) : hit;
+          return {
+            size: hit.byteLength,
+            body: new Blob([slice as BlobPart]).stream(),
+            arrayBuffer: async () => slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength),
+          };
+        },
+        async head(key: string) {
+          const hit = r2Store.get(key);
+          return hit ? { size: hit.byteLength } : null;
+        },
+        async delete(keys: string | string[]) {
+          for (const k of Array.isArray(keys) ? keys : [keys]) r2Store.delete(k);
+        },
+      } as unknown as R2Bucket;
+      runtime.mailR2 = { bucket: fakeR2, name: 'cf-mail-fixture', write: true };
+
+      // 3. Construct a real RFC 5322 multipart message with Authentication-Results, DKIM-Signature, Bcc to scrub, and attachment.
+      const inboundMsgId = `inbound-${randomUUID()}@sender.example`;
+      const attachmentContent = 'Invoice #9001 — Paid in full.';
+      const rawMimeText = [
+        'Return-Path: <customer@sender.example>',
+        'Received: from mail.sender.example (203.0.113.10) by mx.cloudflare.net with ESMTPS; Wed, 04 Dec 2026 12:00:00 +0000',
+        'Authentication-Results: mx.cloudflare.net; spf=pass smtp.mailfrom=customer@sender.example; dkim=pass header.d=sender.example; dmarc=pass header.from=sender.example',
+        'DKIM-Signature: v=1; a=rsa-sha256; d=sender.example; s=sel1; h=from:to:subject:date:message-id; bh=47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=; b=dGVzdA==',
+        'From: "Clara Customer" <customer@sender.example>',
+        `To: Support Agent <agent@${domain}>`,
+        'Bcc: hidden-audit@sender.example',
+        'Subject: Question about Invoice #9001',
+        'Date: Wed, 04 Dec 2026 12:00:00 +0000',
+        `Message-ID: <${inboundMsgId}>`,
+        'MIME-Version: 1.0',
+        'Content-Type: multipart/mixed; boundary="cf-mixed-42"',
+        '',
+        '--cf-mixed-42',
+        'Content-Type: text/plain; charset="utf-8"',
+        '',
+        'Hi team, please confirm receipt of Invoice #9001.',
+        '--cf-mixed-42',
+        'Content-Type: text/plain; name="invoice-9001.txt"',
+        'Content-Disposition: attachment; filename="invoice-9001.txt"',
+        'Content-Transfer-Encoding: base64',
+        '',
+        Buffer.from(attachmentContent, 'utf8').toString('base64'),
+        '--cf-mixed-42--',
+        '',
+      ].join('\r\n');
+      const rawMimeBytes = new TextEncoder().encode(rawMimeText);
+
+      // Single-use ReadableStream: proves worker.email() buffers message.raw exactly once!
+      let streamReads = 0;
+      const singleUseRaw = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          streamReads++;
+          assert.equal(streamReads, 1, 'ForwardableEmailMessage.raw must only be read once.');
+          controller.enqueue(rawMimeBytes);
+          controller.close();
+        },
+      });
+
+      const waitUntilPromises: Promise<unknown>[] = [];
+      let rejectedReason: string | null = null;
+      const forwardable = {
+        from: 'customer@sender.example',
+        to: `agent@${domain}`,
+        headers: new Headers({ 'message-id': `<${inboundMsgId}>`, subject: 'Question about Invoice #9001' }),
+        raw: singleUseRaw,
+        rawSize: rawMimeBytes.byteLength,
+        setReject(reason: string) { rejectedReason = reason; },
+        forward: async () => {},
+        reply: async () => {},
+      } as unknown as ForwardableEmailMessage;
+
+      const workerEnv = {
+        PUBLIC_URL: PUBLIC_ORIGIN,
+        BANE_ROOT_SECRET: AUTH_SECRET,
+        MULTI_TENANT: 'false',
+        MAIL_PROVIDER: 'cloudflare',
+        ENABLE_LIVE_SES: 'true',
+        MAIL_STORE: 'r2',
+        MAIL_BUCKET: 'cf-mail-fixture',
+        HYPERDRIVE: { connectionString: FIXTURE_DATABASE_URL! },
+        ATTACHMENTS: fakeR2,
+        MAIL: fakeR2,
+        EMAIL: { send: async () => ({ messageId: 'unused-on-ingest' }) },
+        WAKE_QUEUE: { send: async () => {}, sendBatch: async () => {} },
+        WEBHOOK_QUEUE: { send: async () => {}, sendBatch: async () => {} },
+        FEEDBACK_QUEUE: { send: async () => {}, sendBatch: async () => {} },
+        ADMISSION: { limit: async () => ({ success: true }) },
+        SNS_CERT_MISSES: { limit: async () => ({ success: true }) },
+        DISPATCHER: {
+          idFromName: (n: string) => n,
+          get: () => ({ fetch: async () => new Response('ok') }),
+        },
+      } as unknown as Env;
+
+      const execCtx = {
+        waitUntil(p: Promise<unknown>) { waitUntilPromises.push(p); },
+        passThroughOnException() {},
+      } as unknown as ExecutionContext;
+
+      await worker.email!(forwardable, workerEnv, execCtx);
+      await Promise.allSettled(waitUntilPromises);
+      assert.equal(rejectedReason, null);
+      assert.equal(streamReads, 1);
+
+      // Verify stored raw MIME in R2 scrubbed the Bcc header.
+      const rawKeys = [...r2Store.keys()].filter(k => k.endsWith('.eml'));
+      assert.equal(rawKeys.length, 1);
+      const storedRawText = new TextDecoder().decode(r2Store.get(rawKeys[0]!)!);
+      assert.ok(!/hidden-audit@sender\.example/i.test(storedRawText), 'Bcc recipient must be scrubbed from stored raw MIME.');
+      assert.ok(!/^Bcc:/im.test(storedRawText), 'Bcc header must be stripped from stored raw MIME.');
+
+      // 4. Read back via inbox REST API and download attachment via signed /v1/objects token.
+      const listReply = ok(await api('GET', `/v1/inboxes/${inbox.id}/messages`, undefined, {}, inboxKey));
+      assert.equal(listReply.data.length, 1);
+      const msgSummary = listReply.data[0]!;
+      assert.equal(msgSummary.subject, 'Question about Invoice #9001');
+      assert.equal(msgSummary.from.address, 'customer@sender.example');
+      assert.deepEqual(msgSummary.auth, { spf: 'PASS', dkim: 'PASS', dmarc: 'PASS' });
+      assert.equal(msgSummary.attachmentCount, 1);
+
+      const detail = ok(await api('GET', `/v1/inboxes/${inbox.id}/messages/${msgSummary.id}`, undefined, {}, inboxKey));
+      assert.match(detail.text, /confirm receipt of Invoice #9001/);
+      assert.equal(detail.attachments.length, 1);
+      assert.equal(detail.attachments[0].filename, 'invoice-9001.txt');
+      assert.ok(detail.attachments[0].url, 'Signed attachment download URL must be present.');
+
+      const objPath = new URL(detail.attachments[0].url).pathname;
+      const objRes = await app.fetch(new Request(`${PUBLIC_ORIGIN}${objPath}`), runtime);
+      assert.equal(objRes.status, 200);
+      assert.equal(await objRes.text(), attachmentContent);
+
+      // 5. Read back via MCP (/mcp?codemode=false) using the scoped inbox bearer key!
+      const mcpHeaders = { accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-11-25' };
+      const mcpList = ok(await api('POST', '/mcp?codemode=false', {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'listInboxMessages', arguments: { id: inbox.id } },
+      }, mcpHeaders, inboxKey));
+      assert.equal(mcpList.result.isError, false);
+      assert.equal(mcpList.result.structuredContent.data.length, 1);
+      assert.equal(mcpList.result.structuredContent.data[0].id, msgSummary.id);
+
+      const mcpGet = ok(await api('POST', '/mcp?codemode=false', {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'getInboxMessage', arguments: { id: inbox.id, messageId: msgSummary.id } },
+      }, mcpHeaders, inboxKey));
+      assert.equal(mcpGet.result.isError, false);
+      assert.match(mcpGet.result.structuredContent.text, /Invoice #9001/);
+
+      // 6. Reply from the persistent inbox and verify Cloudflare Email Sending receives In-Reply-To & References!
+      const outboundCalls: Json[] = [];
+      runtime.cloudflareEmail = {
+        async send(msg: unknown) {
+          outboundCalls.push(msg as Json);
+          return { messageId: 'cf-reply-01J9XYZ' };
+        },
+      };
+
+      const replyRes = ok(await api('POST', `/v1/inbound/threads/${msgSummary.threadId}/reply`, {
+        addressId: inbox.id,
+        replyToMessageId: msgSummary.id,
+        text: 'Confirmed — Invoice #9001 is received!',
+      }, {}, inboxKey), 202);
+
+      assert.equal((await runDispatcher(runtime, { region: REGION, gate: initialGate(), lanes: 1 })).sent, 1);
+      assert.equal(outboundCalls.length, 1);
+      assert.deepEqual(outboundCalls[0]!.from, { email: `agent@${domain}`, name: 'Support Agent' });
+      assert.deepEqual(outboundCalls[0]!.to, ['customer@sender.example']);
+      assert.equal(outboundCalls[0]!.headers['In-Reply-To'], `<${inboundMsgId}>`);
+      assert.equal(outboundCalls[0]!.headers['References'], `<${inboundMsgId}>`);
+
+      // Sync outbound mailbox status + Sent archive without touching AWS S3 or synthesizing .amazonses.com!
+      await syncOutboundMessages(runtime);
+      await archiveSentMessage(runtime, wid, replyRes.id);
+      const [syncedReply] = (await db.query('SELECT status, message_id, raw_bucket, raw_key FROM mail_messages WHERE workspace_id = $1 AND id = $2', [wid, replyRes.id])).rows;
+      assert.equal(syncedReply.status, 'sent');
+      assert.equal(syncedReply.message_id, `cf-reply-01J9XYZ@${domain}`);
+      assert.equal(syncedReply.raw_bucket, 'r2:cf-mail-fixture');
+      assert.ok(syncedReply.raw_key);
+    });
+  });
+
+  test('self-hosted HMAC bridge POST /v1/internal/cloudflare-inbound and companion Worker enforce signatures, replay window and idempotency', async t => {
+    const companionWorker = (await import('../examples/cloudflare-inbound-worker/src/index.js')).default;
+    const { signCloudflareInboundPayload } = await import('./src/mailbox/ingest/cloudflare.js');
+
+    // 1. Disabled (CLOUDFLARE_INBOUND_SECRET unset) returns 404 NOT_FOUND with x-request-id.
+    await withCloudflareWorkspace(t, { CLOUDFLARE_INBOUND_SECRET: undefined }, async ({ app, runtime }) => {
+      const res = await app.fetch(new Request(`${PUBLIC_ORIGIN}/v1/internal/cloudflare-inbound`, {
+        method: 'POST',
+        body: 'From: a@b.example\r\nTo: c@d.example\r\nSubject: Off\r\n\r\nHi',
+      }), runtime);
+      assert.equal(res.status, 404);
+      assert.ok(res.headers.get('x-request-id'));
+    });
+
+    // 2. Enabled with CLOUDFLARE_INBOUND_SECRET: verify auth rejections, companion worker forwarding, local: object download, and idempotency.
+    await withCloudflareWorkspace(t, { CLOUDFLARE_INBOUND_SECRET: cfInboundKey }, async ({ app, runtime, api }) => {
+      const domain = `cf-bridge-${randomUUID().slice(0, 8)}.example.com`;
+      t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = input instanceof Request ? input : new Request(input, init);
+        const u = new URL(req.url);
+        if (u.hostname === 'cloudflare-dns.com' || u.hostname === 'dns.google') {
+          return dohResponse(u.searchParams.get('name') ?? '', u.searchParams.get('type') ?? 'TXT', domain);
+        }
+        if (u.origin === 'https://api.cloudflare.com' && u.pathname.endsWith('/email/sending/subdomains')) {
+          return Response.json({ success: true, result: [{ name: domain, status: 'active', enabled: true }] });
+        }
+        if (u.origin === PUBLIC_ORIGIN && u.pathname === '/v1/internal/cloudflare-inbound') {
+          return await app.fetch(req, runtime);
+        }
+        throw new Error(`Unexpected fetch in bridge test: ${u.href}`);
+      });
+
+      const dom = ok(await api('POST', '/v1/domains', { name: domain }), 201);
+      ok(await api('POST', `/v1/domains/${dom.id}/verify`));
+      ok(await api('POST', `/v1/inbound/domains/${dom.id}/enable`, {}), 202);
+      const inbox = ok(await api('POST', '/v1/inboxes', {
+        type: 'persistent',
+        domain,
+        localPart: 'docker',
+        credential: { name: 'Docker Inbox Key', permissions: ['read'] },
+      }), 201);
+      const inboxKey = inbox.credential.secret as string;
+      secrets.add(inboxKey);
+
+      const rawMime = new TextEncoder().encode([
+        'Authentication-Results: mx.cloudflare.net; spf=pass smtp.mailfrom=ops@sender.example; dkim=pass header.d=sender.example; dmarc=pass header.from=sender.example',
+        'From: Ops <ops@sender.example>',
+        `To: <docker@${domain}>`,
+        'Bcc: secret-copy@sender.example',
+        'Subject: Bridge delivery check',
+        'Date: Wed, 04 Dec 2026 12:05:00 +0000',
+        `Message-ID: <bridge-${randomUUID()}@sender.example>`,
+        'MIME-Version: 1.0',
+        'Content-Type: multipart/mixed; boundary="bridge-b"',
+        '',
+        '--bridge-b',
+        'Content-Type: text/plain; charset="utf-8"',
+        '',
+        'Hello local Docker Nightmail!',
+        '--bridge-b',
+        'Content-Type: text/plain; name="note.txt"',
+        'Content-Disposition: attachment; filename="note.txt"',
+        '',
+        'Bridge attachment payload',
+        '--bridge-b--',
+        '',
+      ].join('\r\n'));
+
+      const postBridge = async (headers: Record<string, string>, body: Uint8Array = rawMime) => {
+        const res = await app.fetch(new Request(`${PUBLIC_ORIGIN}/v1/internal/cloudflare-inbound`, {
+          method: 'POST',
+          headers: { 'content-type': 'message/rfc822', ...headers },
+          body: body as BodyInit,
+        }), runtime);
+        return { status: res.status, body: await res.json() as Json, headers: res.headers };
+      };
+
+      // Missing signature headers -> 401
+      error(await postBridge({}), 401, 'CLOUDFLARE_INBOUND_AUTH_REQUIRED');
+
+      // Malformed signature -> 401
+      const nowSec = String(Math.floor(Date.now() / 1000));
+      error(await postBridge({
+        'x-cloudflare-inbound-timestamp': nowSec,
+        'x-cloudflare-inbound-signature': 'not-hex',
+        'x-cloudflare-inbound-from': 'ops@sender.example',
+        'x-cloudflare-inbound-to': `docker@${domain}`,
+      }), 401, 'CLOUDFLARE_INBOUND_SIGNATURE_INVALID');
+
+      // Wrong secret -> 401
+      const wrongSig = await signCloudflareInboundPayload('wrong_secret_0123456789abcdef0123456789', nowSec, 'ops@sender.example', `docker@${domain}`, rawMime);
+      error(await postBridge({
+        'x-cloudflare-inbound-timestamp': nowSec,
+        'x-cloudflare-inbound-signature': wrongSig,
+        'x-cloudflare-inbound-from': 'ops@sender.example',
+        'x-cloudflare-inbound-to': `docker@${domain}`,
+      }), 401, 'CLOUDFLARE_INBOUND_SIGNATURE_INVALID');
+
+      // Tampered recipient header -> 401
+      const validSig = await signCloudflareInboundPayload(cfInboundKey, nowSec, 'ops@sender.example', `docker@${domain}`, rawMime);
+      error(await postBridge({
+        'x-cloudflare-inbound-timestamp': nowSec,
+        'x-cloudflare-inbound-signature': validSig,
+        'x-cloudflare-inbound-from': 'ops@sender.example',
+        'x-cloudflare-inbound-to': `tampered@${domain}`,
+      }), 401, 'CLOUDFLARE_INBOUND_SIGNATURE_INVALID');
+
+      // Expired timestamp (> 5 min skew) -> 401
+      const staleSec = String(Math.floor(Date.now() / 1000) - 600);
+      const staleSig = await signCloudflareInboundPayload(cfInboundKey, staleSec, 'ops@sender.example', `docker@${domain}`, rawMime);
+      error(await postBridge({
+        'x-cloudflare-inbound-timestamp': staleSec,
+        'x-cloudflare-inbound-signature': staleSig,
+        'x-cloudflare-inbound-from': 'ops@sender.example',
+        'x-cloudflare-inbound-to': `docker@${domain}`,
+      }), 401, 'CLOUDFLARE_INBOUND_TIMESTAMP_EXPIRED');
+
+      // Valid companion Worker delivery -> 202 stored into local: storage and readable via inbox API!
+      const makeForwardable = () => ({
+        from: 'ops@sender.example',
+        to: `docker@${domain}`,
+        raw: new Blob([rawMime as BlobPart]).stream(),
+        rawSize: rawMime.byteLength,
+        setReject(reason: string) { assert.fail(`Companion worker unexpectedly rejected message: ${reason}`); },
+      }) as unknown as ForwardableEmailMessage;
+      await companionWorker.email(makeForwardable(), {
+        NIGHTMAIL_BASE_URL: PUBLIC_ORIGIN,
+        CLOUDFLARE_INBOUND_SECRET: cfInboundKey,
+      });
+
+      // Duplicate companion Worker delivery of the exact same raw MIME -> idempotent, still 1 message!
+      await companionWorker.email(makeForwardable(), {
+        NIGHTMAIL_BASE_URL: PUBLIC_ORIGIN,
+        CLOUDFLARE_INBOUND_SECRET: cfInboundKey,
+      });
+
+      const messages = ok(await api('GET', `/v1/inboxes/${inbox.id}/messages`, undefined, {}, inboxKey));
+      assert.equal(messages.data.length, 1);
+      const msg = ok(await api('GET', `/v1/inboxes/${inbox.id}/messages/${messages.data[0].id}`, undefined, {}, inboxKey));
+      assert.match(msg.text, /Hello local Docker Nightmail!/);
+      assert.equal(msg.attachments.length, 1);
+      // Verify local: bucket attachment download works without R2 when MAIL_PROVIDER=cloudflare.
+      const dlPath = new URL(msg.attachments[0].url).pathname;
+      const dlRes = await app.fetch(new Request(`${PUBLIC_ORIGIN}${dlPath}`), runtime);
+      assert.equal(dlRes.status, 200);
+      assert.equal(await dlRes.text(), 'Bridge attachment payload');
+    });
+  });
+});
