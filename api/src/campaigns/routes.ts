@@ -8,6 +8,7 @@ import type { App, Ctx } from '../core/types.js';
 import { actor } from '../core/access.js';
 import { errors, wrapModuleLoad, ApiError, denied, notFound } from '../core/errors.js';
 import { region } from '../core/ses.js';
+import { cloudflareTransactionalOnlyError } from '../adapters/cloudflare-email.js';
 import { wakeWebhooks } from '../core/jobs.js';
 import { CAMPAIGN_ACTIVE, reviseCampaign, campaignEditable, campaignResumable, runningState, resumeCampaign, clearProbe, restrictToDelivered, queueCampaignRun, setCampaignPacing, wakeCampaignRun, unscheduleCampaign, retireCampaignRun, rescheduleCampaign } from '../core/states.js';
 import { roomName, ADMISSION_MS } from './room-protocol.js';
@@ -212,6 +213,7 @@ export function registerCampaigns(app: App) {
     const input = c.req.valid('json');
     // While senders are off senderId is not a field of this body: refused as the strict schema would, before anything else.
     if (!c.env.config.senders && input.senderId !== undefined) throw unknownSenderField();
+    if (c.env.config.mailProvider === 'cloudflare') throw cloudflareTransactionalOnlyError();
     const a = actor(c, 'send'), campaignId = c.req.valid('param').id;
     // With its key claimed, read and render the draft, then admit the test in one statement that locks the campaign
     // and requires the revision it rendered. A replay rechecks that the caller may still read the campaign.

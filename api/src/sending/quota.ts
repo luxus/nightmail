@@ -1,7 +1,7 @@
 import { sql, getTableColumns } from 'drizzle-orm';
 import type { SESv2Client, SendEmailCommandInput } from '@aws-sdk/client-sesv2';
 import { lazyModule, wrapModuleLoad, ApiError, logError } from '../core/errors.js';
-import { isSimulatedSes, preloadSesTransport } from '../core/ses.js';
+import { isCloudflareMail, isSimulatedSes, preloadSesTransport } from '../core/ses.js';
 import { log } from '../log.js';
 import type { Runtime, Actor } from '../core/types.js';
 import { emails, type CampaignDraft, type ReviewedRecipient, type EmailSnapshot } from '../db/sending.js';
@@ -16,6 +16,7 @@ import type { AttachmentRow } from './claim.js';
 
 const loadSesv2 = lazyModule(() => import('@aws-sdk/client-sesv2'));
 const loadSimulatedSes = lazyModule(() => import('../adapters/simulated-ses.js'));
+const loadCloudflareEmail = lazyModule(() => import('../adapters/cloudflare-email.js'));
 
 export type DispatchTransport = {
   GetAccountCommand: typeof import('@aws-sdk/client-sesv2').GetAccountCommand;
@@ -28,6 +29,10 @@ export function loadDispatchTransport(runtime: Runtime): Promise<DispatchTranspo
     if (isSimulatedSes(runtime)) {
       const [{ GetAccountCommand, SendEmailCommand, SendBulkEmailCommand }, { simulatedSes }] = await Promise.all([loadSesv2(), loadSimulatedSes()]);
       return { GetAccountCommand, SendEmailCommand, SendBulkEmailCommand, clientFor: (rt, reg) => simulatedSes(rt, reg) };
+    }
+    if (isCloudflareMail(runtime)) {
+      const [{ GetAccountCommand, SendEmailCommand, SendBulkEmailCommand }, { cloudflareEmail }] = await Promise.all([loadSesv2(), loadCloudflareEmail()]);
+      return { GetAccountCommand, SendEmailCommand, SendBulkEmailCommand, clientFor: (rt, reg) => cloudflareEmail(rt, reg) };
     }
     const { sesv2: { GetAccountCommand, SendEmailCommand, SendBulkEmailCommand }, getSesSync } = await preloadSesTransport(runtime.config.multiTenant);
     return { GetAccountCommand, SendEmailCommand, SendBulkEmailCommand, clientFor: getSesSync };
