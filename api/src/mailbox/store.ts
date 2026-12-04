@@ -6,8 +6,12 @@ import { mailboxAddresses, mailboxes, mailboxWriteLanes, mailMessages, type Send
 import { mailText } from './text.js';
 
 export type Scope = { workspaceId: string };
-/** SES assigns the wire Message-ID independently of Nightmail's durable receipt. */
-export const sesMessageId = (providerId: string, region: string) => `${providerId}@${region === 'us-east-1' ? 'email' : region}.amazonses.com`;
+/** SES assigns the wire Message-ID independently of Nightmail's durable receipt; Cloudflare returns a full RFC 5322 Message-ID. */
+export const sesMessageId = (providerId: string, region: string) => {
+  const normalized = normalizeMessageId(providerId);
+  if (normalized?.includes('@')) return normalized;
+  return `${providerId}@${region === 'us-east-1' ? 'email' : region}.amazonses.com`;
+};
 /** ON CONFLICT locks even when its WHERE rejects the update: one trip, no idle tuple churn. */
 export async function lockMailboxLane(tx: DbExecutor, workspaceId:string, lane: typeof mailboxWriteLanes.$inferSelect.lane) {
   await tx.execute(sql`INSERT INTO mailbox_write_lanes(workspace_id,lane) VALUES(${workspaceId},${lane}) ON CONFLICT(workspace_id,lane) DO UPDATE SET lane=excluded.lane WHERE false`);

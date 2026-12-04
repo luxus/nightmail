@@ -1,7 +1,8 @@
 import { sql, type SQL } from 'drizzle-orm';
 import type { SESv2Client, Attachment, SendEmailCommandInput } from '@aws-sdk/client-sesv2';
 import { ApiError, logError, databaseConflict, transientDatabaseError, awsDenialFacts } from '../core/errors.js';
-import { isSimulatedSes } from '../core/ses.js';
+import { isCloudflareMail, isSimulatedSes } from '../core/ses.js';
+import { cloudflareTransactionalOnlyError } from '../adapters/cloudflare-email.js';
 import { rowId } from '../core/http.js';
 import { log } from '../log.js';
 import type { Runtime, DbExecutor } from '../core/types.js';
@@ -138,14 +139,14 @@ export async function leaseDue(runtime: Runtime, transport: DispatchTransport, r
           'age_ms',extract(epoch FROM clock_timestamp()-checked_at)*1000)
           FROM ${accountId ? sql`provider_account_limits WHERE aws_account_id=${accountId}` : sql`sending_region_limits WHERE workspace_id=p.workspace_id`}
           AND region=${region} AND max_send_rate>0 AND isfinite(checked_at))` : sql`NULL`} AS quota_sample,
-        ${mx || isSimulatedSes(runtime) ? sql`true` : sql`(
+        ${mx || isSimulatedSes(runtime) || isCloudflareMail(runtime) ? sql`true` : sql`(
         d.report->'provisioned' = 'true'::jsonb AND d.report #> '{account,sendingEnabled}' = 'true'::jsonb
         AND d.credentials_fingerprint = ${await credentialFingerprint(runtime.config)} AND d.public_url = ${discoveryTarget(runtime.config)}
         AND d.trusted_account_id = d.report #>> '{account,id}' AND d.trusted_topic_arn = d.report #>> '{resources,topic,arn}'
         AND d.report->'resources'->p.stream->'sendingEnabled' = 'true'::jsonb)`} AS ready
       FROM (SELECT DISTINCT workspace_id, snapshot->>'kind' AS stream FROM selected) p
       LEFT JOIN ses_installation_settings s USING (workspace_id)
-      ${mx ? sql`JOIN ${sendingConnections(runtime)} pc ON pc.workspace_id=p.workspace_id AND pc.region=${region} AND pc.aws_account_id=${accountId}` : !isSimulatedSes(runtime) ? sql`LEFT JOIN ses_region_discovery d ON d.workspace_id = p.workspace_id AND d.region = ${region}` : sql``}
+      ${mx ? sql`JOIN ${sendingConnections(runtime)} pc ON pc.workspace_id=p.workspace_id AND pc.region=${region} AND pc.aws_account_id=${accountId}` : !isSimulatedSes(runtime) && !isCloudflareMail(runtime) ? sql`LEFT JOIN ses_region_discovery d ON d.workspace_id = p.workspace_id AND d.region = ${region}` : sql``}
     ), reviews AS (
       SELECT carrier, r.renderer_version, r.draft, r.rendered, r.screen, r.content_hash,
         (SELECT jsonb_agg(jsonb_build_object('id',a.id,'workspaceId',a.workspace_id,'filename',a.filename,'contentType',a.content_type,'size',a.size,
@@ -156,7 +157,7 @@ export async function leaseDue(runtime: Runtime, transport: DispatchTransport, r
     )
     SELECT meta.cursor,${liveMx?sql`(SELECT jsonb_agg(to_jsonb(blocked)) FROM (SELECT DISTINCT workspace_id,stream FROM fit WHERE eff_cap IS NOT NULL AND n>0 AND (coalesce(used,0)+n>greatest(50,eff_cap/2) OR eff_remaining<n OR (growth_left IS NOT NULL AND growth_left<n))) blocked)`:sql`NULL`} AS blocked_streams,${sql.join(mailColumns, sql`, `)}, measured.bytes AS snapshot_bytes, s.installation_id, s.default_region, s.enabled_regions, s.ready, s.connection,s.quota_sample,s.probation AS on_probation,s.customer AS outside,
       CASE WHEN leased.dispatch_version > 0 THEN (SELECT count(*)::int FROM sending_email_events v
-        WHERE v.workspace_id=leased.workspace_id AND v.email_id=leased.id AND v.type='provider_throttled' AND v.data->>'code'='SES_THROTTLED') ELSE 0 END AS rate_retries,
+        WHERE v.workspace_id=leased.workspace_id AND v.email_id=leased.id AND v.type='provider_throttled' AND v.data->>'code' IN ('SES_THROTTLED','CLOUDFLARE_THROTTLED')) ELSE 0 END AS rate_retries,
       CASE WHEN leased.dispatch_version > 0 THEN EXISTS (SELECT FROM sending_email_events v
         WHERE v.workspace_id=leased.workspace_id AND v.email_id=leased.id AND v.type='dispatch_deferred' AND v.data->>'code'='SES_BULK_REFUSED') ELSE false END AS bulk_refused,
       r.renderer_version AS review_version, r.draft AS review_draft, r.rendered AS review_rendered,r.assets AS review_assets, r.screen AS review_screen, r.content_hash AS review_hash,
@@ -237,6 +238,9 @@ export class HeldForScreen extends Error { constructor() { super('Queued without
 export async function prepareMail(leased: Leased & { owner: Owner }, loadAttachments: (mail: Mail) => Promise<AttachmentRow[]>): Promise<Prepared> {
   const { runtime, a } = leased.owner;
   let mail = leased.mail;
+  if (runtime.config.mailProvider === 'cloudflare' && (mail.snapshot.kind === 'marketing' || mail.snapshot.bulk || Boolean(mail.campaignId))) {
+    throw cloudflareTransactionalOnlyError();
+  }
   if (mail.simulated && !isSimulatedSes(runtime)) throw new ApiError(409, 'SES_MODE_CHANGED', 'This message was queued for simulated delivery. Submit it again to send through SES.');
   const policy = resolveHostedContentPolicy(runtime.config, {
     shared: !!leased.owner.tenantName, poolTier: leased.owner.poolTier, legacyNames: leased.owner.legacyNames,
@@ -307,10 +311,9 @@ export async function prepareMail(leased: Leased & { owner: Owner }, loadAttachm
   sizeCheck(s, rows);
   const content: SendEmailCommandInput['Content'] = s.mime || s.raw
     ? { Raw: { Data: new TextEncoder().encode(s.mime ?? s.raw) } }
-    // Inline images are built as multipart/related raw MIME (Simple places them beside the body). Raw MIME is
-    // base64-encoded again inside SES's JSON body, about 3.2 times the files at once, so a message with more than the
-    // lane budget of files goes as Simple content, as Hosted mail always does.
-    : !leased.owner.tenantName && s.html && parts.some(part => part.ContentDisposition === 'INLINE') && rows.reduce((n, row) => n + row.size, 0) <= SEND_LIMITS.laneBytes
+    // Inline images are built as multipart/related raw MIME for SES (Simple places them beside the body). Cloudflare
+    // Email Sending supports inline disposition + contentId natively on structured sends, so keep Simple content there.
+    : !isCloudflareMail(runtime) && !leased.owner.tenantName && s.html && parts.some(part => part.ContentDisposition === 'INLINE') && rows.reduce((n, row) => n + row.size, 0) <= SEND_LIMITS.laneBytes
       ? { Raw: { Data: inlineMessage(s, parts) } }
       : simpleContent(s, parts);
   return { ...leased, mail, snapshot: s, content, unsubscribe, stored };
@@ -551,7 +554,7 @@ export function redactDenial(runtime: Runtime, failure: { name?: string; message
   const denial = failure.name === 'AccessDeniedException' && typeof failure.message === 'string' ? failure.message.slice(0, 8192) : '';
   const { deniedAction, awsRequestId } = awsDenialFacts({ message: denial, $metadata: failure.$metadata });
   const deniedResource = denial.match(/on resource:\s*(arn:aws:[a-z0-9-]+:[a-z0-9-]*:\d{12}:[A-Za-z0-9_+=,.@/*:-]{1,512}|\*)(?=\s|$)/)?.[1]?.replace(/[A-Za-z0-9_+=,.%-]+@/g, '[redacted]@');
-  const denialMessage = [runtime.config.aws?.accessKeyId, runtime.config.aws?.secretAccessKey, runtime.config.aws?.sessionToken]
+  const denialMessage = [runtime.config.aws?.accessKeyId, runtime.config.aws?.secretAccessKey, runtime.config.aws?.sessionToken, runtime.config.cloudflare?.apiToken]
     .reduce<string>((text, secret) => secret ? text.replaceAll(secret, '[redacted credential]') : text, denial)
     .replace(/https?:\/\/[^\s]+/gi, '[redacted URL]')
     .replace(/[A-Za-z0-9.!#$%&'*+\/=?^_`{|}~-]+@[A-Za-z0-9.-]+/g, '[redacted email]')

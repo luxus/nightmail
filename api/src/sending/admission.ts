@@ -1,6 +1,6 @@
 import { sql, type SQL } from 'drizzle-orm';
 import { ApiError, denied } from '../core/errors.js';
-import { isSimulatedSes } from '../core/ses.js';
+import { isCloudflareMail, isSimulatedSes } from '../core/ses.js';
 import { log } from '../log.js';
 import type { Runtime } from '../core/types.js';
 import { SEND_LIMITS } from './limits.js';
@@ -51,7 +51,7 @@ async function policy(runtime: Runtime) {
   return { limits: SEND_LIMITS, simulated: sim, multiTenant: cfg.multiTenant, regional: regionalSending(runtime), trustedPool: !!cfg.trustedPool,
     requireDmarc: cfg.multiTenant && !!cfg.requireDmarcForBulk, platform: platform ? JSON.parse(platform) : null, platformWorkspace: cfg.platformDomainWorkspace ?? null,
     caps: cfg.hostedSendCaps, headroom: cfg.dispatch.dailyHeadroomPercent, emailUc: RATES.emailUc.toString(), builtin: builtinPolicy(cfg),
-    readiness: !cfg.multiTenant && !sim ? { fingerprint: await credentialFingerprint(cfg), target: discoveryTarget(cfg) } : null };
+    readiness: !cfg.multiTenant && !sim && !isCloudflareMail(runtime) ? { fingerprint: await credentialFingerprint(cfg), target: discoveryTarget(cfg) } : null };
 }
 /** A campaign's pause codes that quarantine it: the automatic pause, the list probe and the ramp's check of a step. */
 export const QUARANTINE_CODES = ['LIST_QUALITY', 'BOUNCE_RATE_HIGH', 'COMPLAINT_RATE_HIGH', 'BLOCKLISTED'];
