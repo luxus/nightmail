@@ -1,0 +1,69 @@
+export interface Env {
+  NIGHTMAIL_BASE_URL: string;
+  CLOUDFLARE_INBOUND_SECRET: string;
+}
+
+const utf8 = new TextEncoder();
+
+function hex(buffer: ArrayBuffer): string {
+  return Array.from(new Uint8Array(buffer), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function signInboundPayload(
+  secret: string,
+  timestamp: string,
+  from: string,
+  to: string,
+  raw: Uint8Array,
+): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    utf8.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const prefix = utf8.encode(`${timestamp}\n${from}\n${to}\n`);
+  const payload = new Uint8Array(prefix.byteLength + raw.byteLength);
+  payload.set(prefix, 0);
+  payload.set(raw, prefix.byteLength);
+  return `sha256=${hex(await crypto.subtle.sign('HMAC', key, payload))}`;
+}
+
+export default {
+  async email(message: ForwardableEmailMessage, env: Env): Promise<void> {
+    if (!env.CLOUDFLARE_INBOUND_SECRET || env.CLOUDFLARE_INBOUND_SECRET.length < 32) {
+      throw new Error('CLOUDFLARE_INBOUND_SECRET must be configured as a Worker secret (>= 32 chars).');
+    }
+    // ForwardableEmailMessage.raw is a single-use ReadableStream; buffer once.
+    const raw = new Uint8Array(await new Response(message.raw).arrayBuffer());
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const from = message.from ?? '';
+    const to = message.to ?? '';
+    const signature = await signInboundPayload(env.CLOUDFLARE_INBOUND_SECRET, timestamp, from, to, raw);
+    const endpoint = new URL('/v1/internal/cloudflare-inbound', env.NIGHTMAIL_BASE_URL).toString();
+
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: {
+        'content-type': 'message/rfc822',
+        'x-cloudflare-inbound-timestamp': timestamp,
+        'x-cloudflare-inbound-from': from,
+        'x-cloudflare-inbound-to': to,
+        'x-cloudflare-inbound-signature': signature,
+      },
+      body: raw,
+    });
+
+    if (response.status === 413 || response.status === 422) {
+      const body = await response.json().catch(() => null) as { error?: { message?: string } } | null;
+      message.setReject(body?.error?.message ?? 'Message rejected by Nightmail policy.');
+      return;
+    }
+    if (!response.ok) {
+      // Throw on 401/429/5xx so Cloudflare Email Routing retries transient failures instead of dropping mail.
+      throw new Error(`Nightmail inbound bridge returned HTTP ${response.status}`);
+    }
+  },
+};
