@@ -18,6 +18,7 @@ import { awsError, canonical, feedbackUrl, policyReady, POOL_INSTALLATION, setup
 import { bucketPolicy, copiedMailExpiryRules, deliveryPolicy, inboundPolicy, lifecycleRules, productionMxBucket, publicAccessBlock, receiptRule, redrivePolicy, STAGING_PREFIX } from '../mail-controls.js';
 import { platformCredentials, workspaceConnection, workspaceCredentials,type ReadyConnection } from '../ses/byo/credentials.js';
 import { activateReceiving, claimReceivable, connectionReady, hostEnabled, hostRoutesSql, noteReconcileFailure, selfHostedFrom } from '../core/states.js';
+import { checkCloudflareMx, ensureCloudflareMailboxRegion, isSelfHostedCloudflare } from '../domains/cloudflare.js';
 
 const OWNER_TAG = tagKey('installation-id');
 const PURPOSE_TAG = tagKey('purpose');
@@ -266,6 +267,22 @@ export async function preparePoolReceiving(runtime:Runtime,region:string,account
  * a receipt rule with no recipients matches every address on every domain.
  */
 export async function reconcileRegion(runtime: Runtime, region: string, workspaceId:string): Promise<void> {
+  if (isSelfHostedCloudflare(runtime)) {
+    await ensureCloudflareMailboxRegion(runtime, workspaceId, region);
+    const rows = await runtime.db.select().from(mailboxDomains).where(and(eq(mailboxDomains.workspaceId, workspaceId), eq(mailboxDomains.region, region), isNull(mailboxDomains.parentId)));
+    const now = new Date().toISOString();
+    for (const row of rows) {
+      if (row.status === 'disabling') {
+        await runtime.db.update(mailboxDomains).set({ status: 'disabled', lastError: null, updatedAt: now }).where(and(eq(mailboxDomains.id, row.id), eq(mailboxDomains.status, 'disabling')));
+        continue;
+      }
+      if (row.status !== 'provisioning') continue;
+      const mx = await checkCloudflareMx(row.name);
+      await runtime.db.update(mailboxDomains).set({ status: mx.state === 'active' ? 'active' : 'waiting_for_mx', mx, checkedAt: mx.checkedAt, enabledAt: row.enabledAt ?? now, lastError: null, updatedAt: now })
+        .where(and(eq(mailboxDomains.id, row.id), eq(mailboxDomains.status, row.status)));
+    }
+    return;
+  }
   assertSesConfigured(runtime);
   const scoped={...runtime,config:{...runtime.config,workspaceId}};
   const connection=runtime.config.multiTenant ? await workspaceConnection(scoped,region) : undefined;
@@ -417,9 +434,10 @@ export async function refreshMailboxDns(runtime: Runtime) {
       WHERE jobs.status NOT IN ('pending','running') AND jobs.created_at<=now()-interval '50 minutes'`);
     return;
   }
+  const cfMail = isSelfHostedCloudflare(runtime);
   const rows = await runtime.db.select().from(mailboxDomains).where(and(isNull(mailboxDomains.parentId), inArray(mailboxDomains.status, ['waiting_for_mx', 'active']), sql`(${mailboxDomains.checkedAt} IS NULL OR ${mailboxDomains.checkedAt} < now() - interval '50 minutes')`)).limit(50);
   for (const row of rows) {
-    const mx = await checkMx(row.name, row.region, null);
+    const mx = cfMail ? await checkCloudflareMx(row.name) : await checkMx(row.name, row.region, null);
     await saveMailboxMx(runtime.db,row.workspaceId,row.domainId,mx);
   }
 }

@@ -7,9 +7,10 @@ import { mailText } from './text.js';
 
 export type Scope = { workspaceId: string };
 /** SES assigns the wire Message-ID independently of Nightmail's durable receipt; Cloudflare returns a full RFC 5322 Message-ID. */
-export const sesMessageId = (providerId: string, region: string) => {
+export const sesMessageId = (providerId: string, region: string, fallbackHost?: string) => {
   const normalized = normalizeMessageId(providerId);
   if (normalized?.includes('@')) return normalized;
+  if (fallbackHost) return `${providerId}@${fallbackHost}`;
   return `${providerId}@${region === 'us-east-1' ? 'email' : region}.amazonses.com`;
 };
 /** ON CONFLICT locks even when its WHERE rejects the update: one trip, no idle tuple churn. */

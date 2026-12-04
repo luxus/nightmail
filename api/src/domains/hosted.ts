@@ -28,6 +28,7 @@ import { BUILTIN_UNSUPPORTED, BUILTIN_CAPS, builtinLimitsText } from './builtin-
 import { tagKey, hasTags } from '../core/resource-tags.js';
 import { withLinkRecords, ownLinkHosts } from './link-domains.js';
 import { scoped } from '../webhooks/crypto.js';
+import { cloudflareDomainReadiness, isSelfHostedCloudflare } from './cloudflare.js';
 
 type Sesv2Mod = typeof import('@aws-sdk/client-sesv2');
 export const loadOperationsSesv2 = lazyModule((): Promise<Sesv2Mod> => import('@aws-sdk/client-sesv2'));
@@ -828,7 +829,10 @@ export async function account(runtime: Runtime, wid: string, requested?: string)
 /** listDomains' own checks (the notMember path guard runs first): read permission and, self-hosted, a configured region with live SES. */
 export function domainReader(c: Ctx, requested?: string) {
   const a = actor(c);
-  if (!c.env.config.multiTenant) { region(c.env, requested ?? c.env.config.regions[0]!); assertSesConfigured(c.env); }
+  if (!c.env.config.multiTenant) {
+    region(c.env, requested ?? c.env.config.regions[0]!);
+    if (!isSelfHostedCloudflare(c.env)) assertSesConfigured(c.env);
+  }
   return a;
 }
 type DomainQuery = { limit: number; region?: string; refresh: 'true' | 'false'; cursor?: string; /** The caller counts the quota in a statement of its own (getOverviewSetup). */ countedElsewhere?: boolean };
@@ -850,6 +854,11 @@ async function domainRows(c: Ctx, a: Actor, q: DomainQuery): Promise<z.infer<typ
     return {data:rows.slice(0,q.limit).map(r=>derivedReadiness({...r,...r.row,connection:{kind:r.kind,legacy:r.legacy}},c.env.config)),nextCursor:rows.length>q.limit?rows[q.limit-1]!.row.id:null,...quota && quota.limit !== null ? {quota:{used:quota.used,limit:quota.limit}} : {}};
   }
   const rows = await c.env.db.select({row:domains,mx:mailboxDomains.mx,status:mailboxDomains.status}).from(domains).leftJoin(mailboxDomains,and(eq(mailboxDomains.workspaceId,domains.workspaceId),eq(mailboxDomains.domainId,domains.id),isNull(mailboxDomains.parentId))).where(where).orderBy(desc(domains.id)).limit(q.limit + 1);
+  if (isSelfHostedCloudflare(c.env)) {
+    const mode = q.refresh === 'false' ? 'cached' : 'read';
+    const data = await Promise.all(rows.slice(0, q.limit).map(({row, mx, status}) => cloudflareDomainReadiness(c.env, a.workspaceId, row, mode, { mx, status })));
+    return { data, nextCursor: rows.length > q.limit ? rows[q.limit - 1]!.row.id : null };
+  }
   if (q.refresh === 'false') {
     const reports = await c.env.db.select({ region: sesRegions.region, report: sesRegions.report }).from(sesRegions).where(eq(sesRegions.workspaceId, a.workspaceId));
     const data = rows.slice(0, q.limit).map(({row,mx,status}) => {
