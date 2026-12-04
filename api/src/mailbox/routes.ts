@@ -668,6 +668,8 @@ import { endInbox, registerInboxes } from './inboxes/routes.js';
 import { registerMailObjects } from './object-route.js';
 import {registerMailGateway} from '../protocol/gateway.js';
 import {registerMxInbound} from '../protocol/mx.js';
+import { ingestCloudflareEmail, MAX_CLOUDFLARE_INBOUND_BYTES, precheckCloudflareInboundHeaders, verifyCloudflareInboundSignature } from './ingest/cloudflare.js';
+import { notFound } from '../core/errors.js';
 export function registerMailbox(app: App) {
   registerRouting(app);
   registerRituals(app);
@@ -684,6 +686,38 @@ export function registerMailbox(app: App) {
   registerMailObjects(app);
   registerMailGateway(app);
   registerMxInbound(app);
+  app.post('/v1/internal/cloudflare-inbound', async c => {
+    const secret = c.env.config.cloudflare?.inboundSecret;
+    if (!secret) notFound('Endpoint');
+    const rawFrom = c.req.header('x-cloudflare-inbound-from') ?? '';
+    const rawTo = c.req.header('x-cloudflare-inbound-to') ?? '';
+    const prechecked = precheckCloudflareInboundHeaders(
+      c.req.header('x-cloudflare-inbound-timestamp'),
+      c.req.header('x-cloudflare-inbound-signature'),
+      rawTo,
+    );
+    await boundRequestBody(c, MAX_CLOUDFLARE_INBOUND_BYTES);
+    const raw = new Uint8Array(await c.req.arrayBuffer());
+    const valid = await verifyCloudflareInboundSignature(
+      secret,
+      prechecked.timestamp,
+      prechecked.signature,
+      rawFrom,
+      rawTo,
+      raw,
+    );
+    if (!valid) throw new ApiError(401, 'CLOUDFLARE_INBOUND_SIGNATURE_INVALID', 'The inbound HMAC-SHA256 signature is invalid.');
+    const outcome = await ingestCloudflareEmail(c.env, {
+      envelopeFrom: rawFrom,
+      envelopeTo: prechecked.recipients,
+      raw,
+      receivedAt: c.req.header('x-cloudflare-inbound-received-at'),
+    });
+    if (outcome.status === 'rejected') {
+      throw new ApiError(422, 'CLOUDFLARE_INBOUND_REJECTED', outcome.rejectReason ?? 'Inbound message rejected.');
+    }
+    return c.json({ ok: true as const, status: outcome.status, messageId: outcome.messageId, recipients: outcome.recipients }, 202);
+  });
   app.openapi(createRoute({method:'delete',path:'/v1/inbound/retired/{address}',operationId:'releaseRetiredAddress',tags:['Inbound addresses'],security,summary:'Release a retired address',description:'Release a retired address for reuse (workspace admin).',request:{params:z.object({address:z.email().max(254)})},responses:{200:response(Ok),...errors}}),async c=>{
     const v=admin(c);await c.env.db.execute(sql`WITH released AS (DELETE FROM mail_retired_addresses WHERE workspace_id=${v.workspaceId} AND address=${c.req.valid('param').address.toLowerCase()} RETURNING address),
       audit AS (${auditInsert(auditContext(c),{action:'address.release',workspaceId:v.workspaceId,target:{type:'address',id:sql`released.address`},before:sql`jsonb_build_object('address',released.address)`},{from:sql`released`})}) SELECT 1`);return c.json({ok:true as const},200);

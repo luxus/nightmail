@@ -35,7 +35,7 @@ const operatorPath = (pathname: string) => pathname === '/v1/operator' || pathna
 const supportPath = (pathname: string) => pathname === '/v1/support' || pathname.startsWith('/v1/support/');
 function routeGroupFor(pathname: string): RouteGroup | null {
   if (pathname.startsWith('/i/')) return 'linked-images';
-  if(pathname==='/internal/v1/mail' || pathname==='/internal/v1/mx')return 'mailbox';
+  if(pathname==='/internal/v1/mail' || pathname==='/internal/v1/mx' || pathname==='/v1/internal/cloudflare-inbound')return 'mailbox';
   if (pathname === '/internal/v1/analytics' || pathname === '/internal/v1/analytics/export') return 'analytics';
   if (pathname === '/internal/v1/database-disk') return 'disk-alert';
   if (pathname === '/v1/public/stats' || pathname === '/v1/public/signups') return 'public-stats';
@@ -161,9 +161,9 @@ const ROUTE_HINTS: [RegExp, RegExp, string][] = [
 ];
 /** A flows route while flows are off (flows/gate.ts), or a senders route while senders are (senders/gate.ts): it answers as a
  *  path no route answers. */
-const featureOff = (c: Ctx) => (!c.env?.config?.flows && flowsRoute(c.req.method, c.req.path)) || (!c.env?.config?.senders && sendersRoute(c.req.path));
+const featureOff = (c: Ctx) => (!c.env?.config?.flows && flowsRoute(c.req.method, c.req.path)) || (!c.env?.config?.senders && sendersRoute(c.req.path)) || (!c.env?.config?.cloudflare?.inboundSecret && c.req.path === '/v1/internal/cloudflare-inbound');
 /** The routes a request may be told of: none of a switch that is off. */
-const offered = (config: Runtime['config'] | undefined, route: { method: string; template: string }) => (config?.flows || !flowsRoute(route.method, route.template)) && (config?.senders || !sendersRoute(route.template));
+const offered = (config: Runtime['config'] | undefined, route: { method: string; template: string }) => (config?.flows || !flowsRoute(route.method, route.template)) && (config?.senders || !sendersRoute(route.template)) && (!route.template.startsWith('/v1/internal/') || Boolean(config?.cloudflare?.inboundSecret));
 // Matched routes whose raw body is bounded below the 12 MiB default before anything parses it ('*' is any method). A
 // route switched off is not matched, so it keeps the unknown-route bound.
 const BODY_LIMITS: [method: string, path: RegExp, bytes: number][] = [
@@ -248,7 +248,7 @@ function unmatchedPath(c: Ctx, workspace: string | undefined) {
 }
 function principalOf(c: Ctx, route: string) {
   const actor = c.get('actor') as Ctx['var']['actor'] | undefined;
-  if (route === '/internal/v1/mail' || route === '/internal/v1/mx') return 'gateway';
+  if (route === '/internal/v1/mail' || route === '/internal/v1/mx' || route === '/v1/internal/cloudflare-inbound') return 'gateway';
   return c.get('principal')?.type ?? actor?.credential ?? (actor ? 'internal' : c.get('mailboxAccess') ? 'inboxKey' : 'anonymous');
 }
 // One line per request: what the nightly report (scripts/nightly-report.ts) counts. Successes are sampled (core.log).
@@ -406,12 +406,14 @@ function createShell(loadDocs: () => Promise<{ doc: Record<string, any>; createL
     if (snsIngress(c.req.path)) return next();
     // Stripe's webhook authenticates with its own signature (billing/stripe-webhook.ts).
     if (c.req.method === 'POST' && c.req.path === '/v1/billing/stripe') return next();
+    // Cloudflare Email Routing bridge authenticates with HMAC-SHA256 when CLOUDFLARE_INBOUND_SECRET is set.
+    if (c.req.method === 'POST' && c.req.path === '/v1/internal/cloudflare-inbound') return next();
     return authenticate(c, next);
   });
   app.use('*', async (c, next) => {
     // MCP has its own streaming reader after OAuth; inbound authenticates its
     // own scoped keys. Unknown routes and public forms are not upload routes.
-    if (c.req.path!=='/internal/v1/mail' && c.req.path!=='/internal/v1/mx' && c.req.path!=='/mcp' && !/^\/v1\/inboxes(?:\/|$)/.test(c.req.path) && !c.req.path.startsWith('/v1/inbound/')) {
+    if (c.req.path!=='/internal/v1/mail' && c.req.path!=='/internal/v1/mx' && c.req.path!=='/v1/internal/cloudflare-inbound' && c.req.path!=='/mcp' && !/^\/v1\/inboxes(?:\/|$)/.test(c.req.path) && !c.req.path.startsWith('/v1/inbound/')) {
       const matched=c.req.matchedRoutes.some(r=>r.method===c.req.method && !r.path.endsWith('*')) && !featureOff(c);
       // The raw-byte attachment upload reads and bounds its own body (a whole file, up to 25 MiB) once it holds the
       // isolate memory for it (sending/mime.ts), so it is not buffered here first.

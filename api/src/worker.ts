@@ -174,6 +174,10 @@ const queueName = (env: Env, key: 'FEEDBACK_QUEUE_NAME' | 'FEEDBACK_PRIORITY_QUE
   const value: unknown = (env as unknown as Record<string, unknown>)[key];
   return typeof value === 'string' && value ? value : fallback;
 };
+const emailBindingOf = (env: Env): Runtime["cloudflareEmail"] => {
+  const candidate = (env as unknown as { EMAIL?: { send?: unknown } }).EMAIL;
+  return candidate && typeof candidate.send === "function" ? candidate as Runtime["cloudflareEmail"] : undefined;
+};
 /** Database connections for a drain of `concurrency` jobs plus the orchestration's own, within the six simultaneous
  *  outbound connections a Worker invocation may open. */
 const poolSize = (concurrency: number) => Math.min(6, concurrency + 2);
@@ -206,7 +210,7 @@ async function withRuntime<T>(env: Env, work: (runtime: Runtime) => Promise<T>, 
   const rooms = env.CAMPAIGN_ROOMS;
   try {
     const notify = workWake(env.WAKE_QUEUE, concurrency);
-    return await work({ db, storage: r2Storage(env.ATTACHMENTS), config, mailR2: env.MAIL && { bucket:env.MAIL,name:setting(env,'MAIL_BUCKET')!,write:setting(env,'MAIL_STORE')==='r2' }, jwksCacheScope: env.HYPERDRIVE,
+    return await work({ db, storage: r2Storage(env.ATTACHMENTS), config, cloudflareEmail: emailBindingOf(env), mailR2: env.MAIL && { bucket:env.MAIL,name:setting(env,'MAIL_BUCKET')!,write:setting(env,'MAIL_STORE')==='r2' }, jwksCacheScope: env.HYPERDRIVE,
       allowSnsCertMiss: async peer => (await env.SNS_CERT_MISSES.limit({key: `bane:sns-miss:${await core.digest(peer)}`})).success,
       allowMalformedSns: async peer => (await env.ADMISSION.limit({key:`bane:sns-malformed:${await core.digest(peer)}`})).success,
       // Weighted so a peer's 20 failed SNS verifications a minute spend the limiter's 6,000 (ses/sns-ingress.ts SnsFailureBudget).
@@ -639,5 +643,25 @@ export default {
       // Last, as it can take minutes: retention of the sent-side tables (elected every 15 minutes).
       try { await (await core.wrapModuleLoad(() => import('./core/maintenance.js'))).retentionTick(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'RETENTION_TICK_FAILED' }); }
     }, poolSize(concurrency));
+  },
+  async email(message, env, ctx) {
+    const { core } = await loadRuntimeDeps();
+    stampLogs(env, core);
+    const { ingestCloudflareEmail, MAX_CLOUDFLARE_INBOUND_BYTES } = await core.wrapModuleLoad(() => import('./mailbox/ingest/cloudflare.js'));
+    if (message.rawSize > MAX_CLOUDFLARE_INBOUND_BYTES) {
+      message.setReject('Message exceeds maximum size of 40 MiB.');
+      return;
+    }
+    // ForwardableEmailMessage.raw is a single-use ReadableStream; buffer once before parsing and object storage.
+    const raw = new Uint8Array(await new Response(message.raw).arrayBuffer());
+    const outcome = await withRuntime(env, runtime => ingestCloudflareEmail(runtime, {
+      envelopeFrom: message.from,
+      envelopeTo: [message.to],
+      raw,
+    }), 1, ctx);
+    if (outcome.status === 'rejected') {
+      message.setReject(outcome.rejectReason ?? 'Message rejected.');
+    }
+    if (typeof ctx?.waitUntil === 'function') ctx.waitUntil(flushDueCounters(env, ctx));
   },
 } satisfies ExportedHandler<Env>;
