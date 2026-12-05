@@ -1,6 +1,5 @@
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { productName } from '../brand.js';
-import { id } from '../core/http.js';
 import type { DbExecutor, Runtime } from '../core/types.js';
 import { mailboxDomains, mailboxRegions, type MxReport } from '../db/mailbox.js';
 import { boundMailBucket } from '../mailbox/objects.js';
@@ -169,12 +168,12 @@ export async function checkCloudflareMx(domain: string, signal?: AbortSignal): P
   };
 }
 
-async function safeTxtValues(name: string, signal: AbortSignal): Promise<string[]> {
+async function safeTxtValues(name: string, signal: AbortSignal): Promise<string[] | null> {
   try {
     const out = await dns(name, 'TXT', signal);
     return out.values.map(txtText);
   } catch {
-    return [];
+    return null;
   }
 }
 
@@ -202,26 +201,29 @@ export async function cloudflareDomainReadiness(
       id: row.id,
       name: row.name,
       region: row.region,
-      verificationStatus: receivingReady ? 'SUCCESS' : 'PENDING',
-      verified: receivingReady,
-      dkimStatus: receivingReady ? 'SUCCESS' : 'PENDING',
+      verificationStatus: 'NOT_STARTED',
+      verified: false,
+      dkimStatus: 'NOT_STARTED',
       dmarc: null,
-      ready: receivingReady,
-      sending: receivingReady ? 'verified' : 'pending',
+      ready: false,
+      sending: 'pending',
       receiving: receivingReady ? 'verified' : 'pending',
       mailFromDomain: null,
       mailFromStatus: null,
-      dnsStatus: 'available',
+      dnsStatus: 'unavailable',
       dnsUnavailableReason: 'Open the domain to refresh DNS details.',
       dns: [
-        { name: row.name, type: 'TXT', value: 'v=spf1 include:_spf.mx.cloudflare.net ~all', purpose: 'sending', status: receivingReady ? 'verified' : 'pending' },
-        { name: `cf-bounce._domainkey.${row.name}`, type: 'TXT', value: 'v=DKIM1; k=rsa; p=...', purpose: 'sending', status: receivingReady ? 'verified' : 'pending' },
+        { name: `cf-bounce.${row.name}`, type: 'TXT', value: 'v=spf1 include:_spf.mx.cloudflare.net ~all', purpose: 'sending', status: 'pending' },
+        { name: `cf-bounce._domainkey.${row.name}`, type: 'TXT', value: 'v=DKIM1; k=rsa; p=...', purpose: 'sending', status: 'pending' },
         { ...(mx?.expected ?? expectedCloudflareMx(row.name)), purpose: 'receiving', status: mx?.state === 'active' ? 'verified' : 'pending' },
       ],
     };
   }
 
-  await ensureCloudflareMailboxRegion(runtime, workspaceId, row.region);
+  // Only mutating domain routes (create / verify) persist region or MX status updates; read stays strictly read-only.
+  if (mode === 'create' || mode === 'verify') {
+    await ensureCloudflareMailboxRegion(runtime, workspaceId, row.region);
+  }
 
   const signal = AbortSignal.timeout(5000);
   const bounceHost = `cf-bounce.${row.name}`;
@@ -235,52 +237,43 @@ export async function cloudflareDomainReadiness(
     mode === 'create' ? Promise.resolve(null) : localDmarc(row.name, bounceHost, mode === 'verify'),
   ]);
 
-  const apexSpfMatches = apexTxt.filter(v => /^v=spf1(?:\s|$)/i.test(v));
-  const bounceSpfMatches = bounceTxt.filter(v => /^v=spf1(?:\s|$)/i.test(v));
+  const dnsLookupFailed = apexTxt === null || bounceTxt === null || dkimValues === null;
+  const apexSpfMatches = (apexTxt ?? []).filter(v => /^v=spf1(?:\s|$)/i.test(v));
+  const bounceSpfMatches = (bounceTxt ?? []).filter(v => /^v=spf1(?:\s|$)/i.test(v));
   const apexSpfReady = apexSpfMatches.length === 1 && spfIncludesCloudflare(apexSpfMatches[0]!);
   const bounceSpfReady = bounceSpfMatches.length === 1 && spfIncludesCloudflare(bounceSpfMatches[0]!);
   const spfReady = apexSpfReady || bounceSpfReady;
 
-  const matchedDkimValue = dkimValues.find(isValidDkimTxt);
+  const matchedDkimValue = (dkimValues ?? []).find(isValidDkimTxt);
   const dkimReady = Boolean(matchedDkimValue);
   const sendingReady = spfReady && dkimReady;
 
-  // Sync mailbox_domains state when Cloudflare Email Routing MX is active or already tracked.
+  // Sync already-enabled mailbox_domains rows on explicit verify; never auto-enable receiving on read.
   let effectiveStatus = stored.status;
-  if (!stored.status && mx.state === 'active') {
-    const now = new Date().toISOString();
-    await runtime.db.insert(mailboxDomains).values({
-      id: id('mdom'),
-      workspaceId,
-      domainId: row.id,
-      name: row.name,
-      region: row.region,
-      status: 'active',
-      mx,
-      checkedAt: mx.checkedAt,
-      enabledAt: now,
-    }).onConflictDoNothing();
-    effectiveStatus = 'active';
-  } else if (stored.status === 'provisioning') {
-    const nextStatus = mx.state === 'active' ? 'active' : 'waiting_for_mx';
-    const now = new Date().toISOString();
-    await runtime.db.update(mailboxDomains).set({
-      status: nextStatus,
-      mx,
-      checkedAt: mx.checkedAt,
-      enabledAt: now,
-      lastError: null,
-      updatedAt: now,
-    }).where(and(eq(mailboxDomains.workspaceId, workspaceId), eq(mailboxDomains.domainId, row.id), isNull(mailboxDomains.parentId)));
-    effectiveStatus = nextStatus;
-  } else if (stored.status === 'waiting_for_mx' || stored.status === 'active') {
-    await saveMailboxMx(runtime.db, workspaceId, row.id, mx);
-    if (mx.state === 'active') effectiveStatus = 'active';
+  if (mode === 'verify') {
+    if (stored.status === 'provisioning') {
+      const nextStatus = mx.state === 'active' ? 'active' : 'waiting_for_mx';
+      const now = new Date().toISOString();
+      await runtime.db.update(mailboxDomains).set({
+        status: nextStatus,
+        mx,
+        checkedAt: mx.checkedAt,
+        enabledAt: now,
+        lastError: null,
+        updatedAt: now,
+      }).where(and(eq(mailboxDomains.workspaceId, workspaceId), eq(mailboxDomains.domainId, row.id), isNull(mailboxDomains.parentId)));
+      effectiveStatus = nextStatus;
+    } else if (stored.status === 'waiting_for_mx' || stored.status === 'active') {
+      await saveMailboxMx(runtime.db, workspaceId, row.id, mx);
+      if (mx.state === 'active') effectiveStatus = 'active';
+    }
   }
 
   const receivingReady = effectiveStatus === 'active' && mx.state === 'active';
-  const spfRecordHost = bounceSpfReady && !apexSpfReady ? bounceHost : row.name;
-  const spfRecordValue = bounceSpfReady && !apexSpfReady
+  // Cloudflare Email Sending publishes SPF on cf-bounce.<domain> by default (avoiding conflicts with existing apex SPF),
+  // while still treating apex SPF with include:_spf.mx.cloudflare.net as verified when present.
+  const spfRecordHost = apexSpfReady && !bounceSpfReady ? row.name : bounceHost;
+  const spfRecordValue = bounceSpfReady
     ? bounceSpfMatches[0]!
     : apexSpfReady
       ? apexSpfMatches[0]!
@@ -292,7 +285,7 @@ export async function cloudflareDomainReadiness(
       type: 'TXT',
       value: spfRecordValue,
       purpose: 'sending',
-      status: spfReady || sendingReady ? 'verified' : 'pending',
+      status: spfReady ? 'verified' : 'pending',
     },
     {
       name: dkimHost,
@@ -338,8 +331,8 @@ export async function cloudflareDomainReadiness(
     receiving: receivingReady ? 'verified' : 'pending',
     mailFromDomain: bounceSpfReady ? bounceHost : null,
     mailFromStatus: bounceSpfReady ? 'SUCCESS' : null,
-    dnsStatus: 'available',
-    dnsUnavailableReason: null,
+    dnsStatus: dnsLookupFailed && !sendingReady ? 'unavailable' : 'available',
+    dnsUnavailableReason: dnsLookupFailed && !sendingReady ? 'DNS lookup failed; retry shortly.' : null,
     dns: dnsRecords,
   };
 }

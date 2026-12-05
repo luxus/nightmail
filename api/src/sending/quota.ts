@@ -58,7 +58,7 @@ export const requeued = (o: Outcome) => o.type === 'provider_throttled' || o.typ
 // pricingPlan/nextPricingPlan: GetAccount's PricingAttributes (migration 595); null when SES did not say.
 export interface QuotaSnapshot { maxSendRate: number; max24HourSend: number; sentLast24Hours: number; customerSent?: number; pricingPlan?: string | null; nextPricingPlan?: string | null; checkedAt: number }
 // Serializable pacing state so a Durable Object survives eviction without bursting.
-export interface GateState { nextAllowedAt: number; txAllowedAt?: number; marketingAllowedAt?: number; quota: QuotaSnapshot | null; refreshAt?: number; sentSinceRefresh: number; brakeUntil?: number; marketingBrakeUntil?: number; recentTxUntil?: number; accountPauseAt?:number; outageUntil?: number; outageStreak?: number; storageUntil?: number; storageStreak?: number; dailyBlockedUntil?: number; ownerCursor?: string; bulkRefusedUntil?: number }
+export interface GateState { nextAllowedAt: number; txAllowedAt?: number; marketingAllowedAt?: number; quota: QuotaSnapshot | null; refreshAt?: number; sentSinceRefresh: number; brakeUntil?: number; marketingBrakeUntil?: number; recentTxUntil?: number; accountPauseAt?:number; outageUntil?: number; outageStreak?: number; storageUntil?: number; storageStreak?: number; dailyBlockedUntil?: number; dailyBlockStreak?: number; ownerCursor?: string; bulkRefusedUntil?: number }
 export const initialGate = (): GateState => ({ nextAllowedAt: 0, quota: null, sentSinceRefresh: 0 });
 /** Target per-shard SES send rate (emails/sec). A Durable Object holds 6 simultaneous outbound connections (~35/s ceiling
  *  at 170 ms SES RTT), so 25/s per shard gives 8 shards at 200/s and scales smoothly to 40 shards at 1,000/s. */
@@ -128,14 +128,24 @@ async function fetchQuota(transport: DispatchTransport, ses: SESv2Client, gate: 
 // checkedAt identifies the sample on the database clock; refreshAt is a deadline on this host.
 // Re-reading the same snapshot (including after restoring an old gate) cannot mint more capacity.
 export function observeQuota(gate: GateState, sample: QuotaSnapshot, refreshMs: number, ageMs = 0) {
+  const now = Date.now();
+  const lacksUsageCounter = sample.max24HourSend < 0 || sample.sentLast24Hours === 0;
   if (!gate.quota || sample.checkedAt > gate.quota.checkedAt) {
     gate.quota = sample; gate.sentSinceRefresh = 0;
     // A sibling's successful GetAccount is evidence too, but not a sample predating the pause.
-    if (gate.accountPauseAt!==undefined && Date.now()-ageMs>gate.accountPauseAt) delete gate.accountPauseAt;
+    if (gate.accountPauseAt!==undefined && now-ageMs>gate.accountPauseAt) delete gate.accountPauseAt;
+    // Only clear a provider daily block when the sample proves remaining daily capacity (or the block window elapsed).
+    // Providers that do not report 24-hour usage (max24HourSend < 0, or sentLast24Hours === 0 with an active block)
+    // must keep dailyBlockedUntil until its backoff expires instead of retrying every minute.
+    if (!gate.dailyBlockedUntil || !lacksUsageCounter || now >= gate.dailyBlockedUntil) {
+      delete gate.dailyBlockedUntil;
+    }
+  } else if (gate.dailyBlockedUntil && lacksUsageCounter && now >= gate.dailyBlockedUntil) {
+    // Cached sample re-read after a Cloudflare/uncounted daily block elapsed: release the block without livelocking.
     delete gate.dailyBlockedUntil;
   }
-  gate.refreshAt = Date.now() + Math.max(Math.min(1000, refreshMs), refreshMs - Math.max(0, ageMs));
-  if (gate.dailyBlockedUntil) gate.refreshAt = gate.dailyBlockedUntil = Math.max(gate.refreshAt, gate.dailyBlockedUntil);
+  gate.refreshAt = now + Math.max(Math.min(1000, refreshMs), refreshMs - Math.max(0, ageMs));
+  if (gate.dailyBlockedUntil) gate.refreshAt = Math.max(gate.refreshAt, gate.dailyBlockedUntil);
   return true;
 }
 // Elect the refresher BEFORE GetAccount, across all DOs/lanes for this account. The election holds a short fence

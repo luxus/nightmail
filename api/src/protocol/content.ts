@@ -1,5 +1,7 @@
 import { sql, eq, and } from 'drizzle-orm';
 import { ApiError, logError } from '../core/errors.js';
+import { cloudflareTransactionalOnlyError, hasCloudflareBulkEvidence } from '../adapters/cloudflare-email.js';
+import { bulkFlags } from '../sending/hosted-sending.js';
 import { id } from '../core/http.js';
 import type { Actor, Ctx } from '../core/types.js';
 import { mailboxes } from '../db/mailbox.js';
@@ -38,6 +40,11 @@ export async function contentWrite(c: Ctx, p: Submitted) {
   const ownsSenders = (addresses: string[]) => !!senders?.every(a => addresses.includes(a));
   const denied = () => new ApiError(403, 'SENDER_NOT_OWNED', 'Use an address owned by this inbox.');
   if (!sender || !ownsSenders(who.owned)) throw denied();
+  if (rt.config.mailProvider === 'cloudflare') {
+    const rawHeaders = m.headers.map(h => ({ name: h.originalKey, value: h.value }));
+    const [rawBulk] = bulkFlags([{ kind: 'transactional', to, cc, bcc, subject: m.subject || '(no subject)', text: m.text, html: m.html, headers: rawHeaders }]);
+    if (rawBulk || hasCloudflareBulkEvidence({ to, cc, bcc, headers: rawHeaders })) throw cloudflareTransactionalOnlyError();
+  }
   const mime = sealedMime(raw) ? await sealedPassthrough(rt, who.w, raw, sender, m.sender?.address) : undefined;
   // Uploads reserve quota and commit immutable objects using their own transactions.
   // Never ask for a second connection while the Worker holds its only one.

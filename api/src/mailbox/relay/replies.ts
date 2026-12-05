@@ -76,9 +76,9 @@ export async function matchCopy(db: DbExecutor, w: string, ids: string[]): Promi
   if (!wanted.length) return null;
   const amazon = wanted.flatMap(id => AMAZON_ID.exec(id)?.[1] ?? []);
   const { rows } = await db.execute<Copy & { ses_message_id: string | null }>(sql`SELECT copy_id,endpoint_id,recipient,business_address,snapshot,thread_id,is_setup_test,ses_message_id,expires_at<=now() AS expired
-    FROM mail_forward_copies WHERE workspace_id=${w} AND (copy_id=ANY(${sql.param(wanted)}::text[]) OR ses_message_id=ANY(${sql.param(amazon)}::text[]))`);
+    FROM mail_forward_copies WHERE workspace_id=${w} AND (copy_id=ANY(${sql.param(wanted)}::text[]) OR ses_message_id=ANY(${sql.param([...new Set([...amazon, ...wanted])])}::text[]))`);
   for (const id of wanted) {
-    const local = AMAZON_ID.exec(id)?.[1], found = rows.find(r => r.copy_id === id || (local !== undefined && r.ses_message_id === local));
+    const local = AMAZON_ID.exec(id)?.[1], found = rows.find(r => r.copy_id === id || r.ses_message_id === id || (local !== undefined && r.ses_message_id === local));
     if (found) return found;
   }
   return null;

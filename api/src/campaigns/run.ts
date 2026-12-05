@@ -4,6 +4,7 @@ import { Buffer } from 'node:buffer';
 import { digest, AudienceSpec, rowId } from '../core/http.js';
 import type { Runtime, Actor, JobHandler } from '../core/types.js';
 import { ApiError, wrapModuleLoad, ModuleLoadError } from '../core/errors.js';
+import { cloudflareTransactionalOnlyError } from '../adapters/cloudflare-email.js';
 import { isSimulatedSes } from '../core/ses.js';
 import { log } from '../log.js';
 import { JobDeferred, MAX_ATTEMPTS, wakeWebhooks } from '../core/jobs.js';
@@ -664,6 +665,7 @@ export const runCampaign: JobHandler = async (runtime, payload, job) => {
       const row = await readRun(runtime, a, campaignId);
       if (!row || !(CAMPAIGN_RUNNING as readonly string[]).includes(row.state)) return;
       if (row.account?.pauseReason && row.expanded < row.total) throw new ApiError(409, 'HOSTED_SENDING_PAUSED', row.account.pauseReason);
+      if (runtime.config.mailProvider === 'cloudflare') throw cloudflareTransactionalOnlyError();
       if (row.simulated !== isSimulatedSes(runtime)) throw new ApiError(409, 'SES_MODE_CHANGED', 'The campaign was launched with a different SES configuration. No more recipients were queued.');
       if (!row.review) throw new ApiError(409, 'CAMPAIGN_SNAPSHOT_INVALID', 'The frozen message source is missing.');
       a.keyId = row.actorKeyId ?? a.keyId;

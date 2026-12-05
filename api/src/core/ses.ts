@@ -29,7 +29,7 @@ export const isCloudflareLive = (runtime: ProviderRuntime) =>
   runtime.config.mailProvider === 'cloudflare' && hasCloudflareSendTransport(runtime);
 export const isSimulatedSes = (runtime: ProviderRuntime) => activeMailProvider(runtime) === 'simulated';
 export function assertCloudflareConfigured(runtime: ProviderRuntime) {
-  if (runtime.config.mailProvider !== 'cloudflare' || !hasCloudflareSendTransport(runtime)) {
+  if (!isCloudflareLive(runtime)) {
     throw new ApiError(
       503,
       'CLOUDFLARE_EMAIL_NOT_CONFIGURED',
