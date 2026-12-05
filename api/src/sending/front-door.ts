@@ -7,7 +7,7 @@ import type { Runtime, DbExecutor, Actor, Ctx, ServerTimings } from '../core/typ
 import { actorMailAccess, actor } from '../core/access.js';
 import { ApiError, ModuleLoadError } from '../core/errors.js';
 import { assertCloudflareConfigured, isCloudflareMail, isSimulatedSes, getSes } from '../core/ses.js';
-import { cloudflareTransactionalOnlyError } from '../adapters/cloudflare-email.js';
+import { cloudflareTransactionalOnlyError, hasCloudflareBulkEvidence } from '../adapters/cloudflare-email.js';
 import { log } from '../log.js';
 import { countScreened } from '../core/states.js';
 import { productName } from '../brand.js';
@@ -587,7 +587,9 @@ export async function admitEmails(call: SendCall, a: Actor, input: SendRequest |
     if (isCloudflareMail(call.runtime)) assertCloudflareConfigured(call.runtime);
     const mktIdx = mails.findIndex(m => m.kind === 'marketing');
     if (mktIdx >= 0) throw cloudflareTransactionalOnlyError(batch ? `emails.${mktIdx}.kind` : 'kind');
-    const bulkIdx = bulkFlags(mails).findIndex(Boolean);
+    const unsubIdx = mails.findIndex(m => Boolean(m.unsubscribe));
+    if (unsubIdx >= 0) throw cloudflareTransactionalOnlyError(batch ? `emails.${unsubIdx}.unsubscribe` : 'unsubscribe');
+    const bulkIdx = bulkFlags(mails).findIndex((flagged, idx) => flagged || hasCloudflareBulkEvidence(mails[idx]!));
     if (bulkIdx >= 0) throw cloudflareTransactionalOnlyError(batch ? `emails.${bulkIdx}` : undefined);
   }
   await assertBuiltinStillSends(call.runtime, call.db ?? call.runtime.db, a.workspaceId, mails.map(m => m.from), batch);
@@ -728,7 +730,9 @@ export async function queueMailboxEmail(runtime: Runtime, db: DbExecutor, held: 
     headers: [...(parsed.data.headers ?? []), ...request.headers.map(h => ({ name: h.Name, value: h.Value }))] }]);
   if (runtime.config.mailProvider === 'cloudflare') {
     if (isCloudflareMail(runtime)) assertCloudflareConfigured(runtime);
-    if (isBulk) throw cloudflareTransactionalOnlyError();
+    if (isBulk || hasCloudflareBulkEvidence({ to: request.to, cc: request.cc, bcc: request.bcc, headers: [...(parsed.data.headers ?? []), ...request.headers] })) {
+      throw cloudflareTransactionalOnlyError();
+    }
   }
   const snapshot = await prepare(parsed.data, null);
   if (request.mime) passThrough(snapshot, request.mime, !!isBulk);

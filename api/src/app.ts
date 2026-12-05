@@ -161,9 +161,11 @@ const ROUTE_HINTS: [RegExp, RegExp, string][] = [
 ];
 /** A flows route while flows are off (flows/gate.ts), or a senders route while senders are (senders/gate.ts): it answers as a
  *  path no route answers. */
-const featureOff = (c: Ctx) => (!c.env?.config?.flows && flowsRoute(c.req.method, c.req.path)) || (!c.env?.config?.senders && sendersRoute(c.req.path)) || (!c.env?.config?.cloudflare?.inboundSecret && c.req.path === '/v1/internal/cloudflare-inbound');
+const cloudflareInboundActive = (config: Runtime['config'] | undefined) =>
+  Boolean(config && !config.multiTenant && config.mailProvider === 'cloudflare' && config.cloudflare?.inboundSecret);
+const featureOff = (c: Ctx) => (!c.env?.config?.flows && flowsRoute(c.req.method, c.req.path)) || (!c.env?.config?.senders && sendersRoute(c.req.path)) || (!cloudflareInboundActive(c.env?.config) && c.req.path === '/v1/internal/cloudflare-inbound');
 /** The routes a request may be told of: none of a switch that is off. */
-const offered = (config: Runtime['config'] | undefined, route: { method: string; template: string }) => (config?.flows || !flowsRoute(route.method, route.template)) && (config?.senders || !sendersRoute(route.template)) && (!route.template.startsWith('/v1/internal/') || Boolean(config?.cloudflare?.inboundSecret));
+const offered = (config: Runtime['config'] | undefined, route: { method: string; template: string }) => (config?.flows || !flowsRoute(route.method, route.template)) && (config?.senders || !sendersRoute(route.template)) && (!route.template.startsWith('/v1/internal/') || cloudflareInboundActive(config));
 // Matched routes whose raw body is bounded below the 12 MiB default before anything parses it ('*' is any method). A
 // route switched off is not matched, so it keeps the unknown-route bound.
 const BODY_LIMITS: [method: string, path: RegExp, bytes: number][] = [

@@ -643,20 +643,53 @@ export default {
   async email(message, env, ctx) {
     const { core } = await loadRuntimeDeps();
     stampLogs(env, core);
-    const { ingestCloudflareEmail, MAX_CLOUDFLARE_INBOUND_BYTES } = await core.wrapModuleLoad(() => import('./mailbox/ingest/cloudflare.js'));
-    if (message.rawSize > MAX_CLOUDFLARE_INBOUND_BYTES) {
+    const [{ ingestCloudflareEmail, MAX_CLOUDFLARE_INBOUND_BYTES, readBoundedStream }, { reserveMemory, runInMemoryScope }] = await Promise.all([
+      core.wrapModuleLoad(() => import('./mailbox/ingest/cloudflare.js')),
+      core.wrapModuleLoad(() => import('./core/isolate-memory.js')),
+    ]);
+    if (typeof message.rawSize === 'number' && message.rawSize > MAX_CLOUDFLARE_INBOUND_BYTES) {
       message.setReject('Message exceeds maximum size of 40 MiB.');
       return;
     }
-    // ForwardableEmailMessage.raw is a single-use ReadableStream; buffer once before parsing and object storage.
-    const raw = new Uint8Array(await new Response(message.raw).arrayBuffer());
-    const outcome = await withRuntime(env, runtime => ingestCloudflareEmail(runtime, {
-      envelopeFrom: message.from,
-      envelopeTo: [message.to],
-      raw,
-    }), 1, ctx);
+    const outcome = await withRuntime(env, async runtime => {
+      if (runtime.config.multiTenant || runtime.config.mailProvider !== 'cloudflare') {
+        return { status: 'rejected' as const, workspaceId: null, messageId: null, recipients: [message.to], rejectReason: 'Cloudflare Email Routing is disabled on this deployment.' };
+      }
+      const hasRawSize = typeof message.rawSize === 'number' && Number.isSafeInteger(message.rawSize) && message.rawSize > 0;
+      const reserveBytes = hasRawSize ? Math.min(message.rawSize, MAX_CLOUDFLARE_INBOUND_BYTES) : MAX_CLOUDFLARE_INBOUND_BYTES;
+      const lease = await reserveMemory(reserveBytes, { route: 'cloudflare.worker-email' });
+      try {
+        // ForwardableEmailMessage.raw is a single-use ReadableStream; enforce 40 MiB cap and verify isolate memory on any growth past rawSize.
+        let raw: Uint8Array;
+        try {
+          raw = await readBoundedStream(
+            message.raw,
+            MAX_CLOUDFLARE_INBOUND_BYTES,
+            undefined,
+            hasRawSize ? reserveBytes : undefined,
+            false,
+            hasRawSize ? bytes => lease.tryResize(bytes) : undefined,
+          );
+        } catch (error) {
+          if (error instanceof core.ApiError && error.status === 413) {
+            return { status: 'rejected' as const, workspaceId: null, messageId: null, recipients: [message.to], rejectReason: 'Message exceeds maximum size of 40 MiB.' };
+          }
+          throw error;
+        }
+        if (raw.byteLength < reserveBytes) lease.shrink(Math.max(1, raw.byteLength));
+        return await runInMemoryScope(Math.max(1, raw.byteLength), () => ingestCloudflareEmail(runtime, {
+          envelopeFrom: message.from,
+          envelopeTo: [message.to],
+          raw,
+        }), () => lease.touch());
+      } finally {
+        lease.release();
+      }
+    }, 1, ctx);
     if (outcome.status === 'rejected') {
       message.setReject(outcome.rejectReason ?? 'Message rejected.');
+    } else if (outcome.status === 'unmatched') {
+      message.setReject('Recipient domain is not configured for inbound receiving.');
     }
     if (typeof ctx?.waitUntil === 'function') ctx.waitUntil(flushDueCounters(env, ctx));
   },

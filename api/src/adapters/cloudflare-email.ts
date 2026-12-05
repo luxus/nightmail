@@ -3,6 +3,10 @@ import PostalMime, { decodeWords } from 'postal-mime';
 import type { Attachment, GetAccountCommandOutput, SESv2Client, SendEmailCommandInput, SendEmailCommandOutput } from '@aws-sdk/client-sesv2';
 import { ApiError } from '../core/errors.js';
 import type { CloudflareEmailBinding, Runtime } from '../core/types.js';
+import { log } from '../log.js';
+import { stripBlindRecipients } from '../mailbox/mime.js';
+import { sealedMime } from '../protocol/submission-mime.js';
+import { BULK } from '../sending/hosted-sending.js';
 
 export const CLOUDFLARE_TRANSACTIONAL_ONLY_MESSAGE =
   'Cloudflare Email Sending supports transactional 1-to-1 email only; marketing and bulk campaign sends are disabled.';
@@ -68,20 +72,13 @@ const STRIPPED_HEADERS = new Set([
   'reply-to',
 ]);
 
-// Official non-X-* custom headers accepted by Cloudflare Email Sending.
+// Official non-X-* custom headers accepted by Cloudflare Email Sending for transactional mail.
+// List-* bulk headers are intentionally omitted because Cloudflare Email Sending is transactional-only.
 const ALLOWED_NON_X_HEADERS = new Set([
   'in-reply-to',
   'references',
   'thread-index',
   'thread-topic',
-  'list-unsubscribe',
-  'list-unsubscribe-post',
-  'list-id',
-  'list-archive',
-  'list-help',
-  'list-owner',
-  'list-post',
-  'list-subscribe',
   'precedence',
   'auto-submitted',
   'content-language',
@@ -97,6 +94,87 @@ const ALLOWED_NON_X_HEADERS = new Set([
   'archived-at',
   'otp-token',
 ]);
+
+const BULK_PRECEDENCE = /^(?:bulk|list|junk)$/i;
+const INVALID_HEADER_CONTROL_CHARS = /[\x00-\x08\x0a-\x1f\x7f]/;
+
+/** Strips RFC 5322 nested parenthesized comments from a structured header value. */
+function stripHeaderComments(raw: string): string {
+  let out = '';
+  let depth = 0;
+  let esc = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (esc) {
+      if (depth === 0) out += ch;
+      esc = false;
+      continue;
+    }
+    if (ch === '\\' && depth > 0) {
+      esc = true;
+      continue;
+    }
+    if (ch === '(') {
+      if (depth === 0) out += ' ';
+      depth++;
+      continue;
+    }
+    if (ch === ')') {
+      if (depth > 0) depth--;
+      continue;
+    }
+    if (depth === 0) out += ch;
+  }
+  return out;
+}
+
+/** True when a header indicates bulk/mailing-list traffic disallowed on Cloudflare Email Sending. */
+export function isCloudflareBulkHeader(name: string, value: string): boolean {
+  const lower = name.trim().toLowerCase();
+  if (!lower) return false;
+  if (lower.startsWith('list-')) return true;
+  if (lower === 'precedence') {
+    const leading = stripHeaderComments(value).trim().split(/[\s;]/, 1)[0] ?? '';
+    return BULK_PRECEDENCE.test(leading);
+  }
+  return false;
+}
+
+/**
+ * Checks Cloudflare-specific transactional-only constraints that are stricter than SES `bulkFlags`:
+ * counts ALL recipients without `@simulator.amazonses.com` exemption, rejects any `List-*` header,
+ * and strips RFC 5322 comments/parameters when checking `Precedence: bulk|list|junk`.
+ */
+export function hasCloudflareBulkEvidence(mail: {
+  to: string | readonly string[];
+  cc?: readonly string[];
+  bcc?: readonly string[];
+  headers?: readonly { name?: string; Name?: string; value?: string; Value?: string }[];
+}): boolean {
+  const toCount = Array.isArray(mail.to) ? mail.to.length : (mail.to ? 1 : 0);
+  const totalRecipients = toCount + (mail.cc?.length ?? 0) + (mail.bcc?.length ?? 0);
+  if (totalRecipients >= BULK.recipients) return true;
+  return Boolean(mail.headers?.some(h => isCloudflareBulkHeader(h.name ?? h.Name ?? '', h.value ?? h.Value ?? '')));
+}
+
+function assertCloudflareRawBulkSafe(rawBytes: Uint8Array): void {
+  const head = Buffer.from(rawBytes.buffer, rawBytes.byteOffset, Math.min(rawBytes.byteLength, 65536)).toString('latin1');
+  const sep = head.search(/\r?\n\r?\n/);
+  const block = sep >= 0 ? head.slice(0, sep) : head;
+  const unfolded = block.replace(/\r?\n[ \t]+/g, ' ');
+  for (const line of unfolded.split(/\r?\n/)) {
+    const colon = line.indexOf(':');
+    if (colon <= 0) continue;
+    const name = line.slice(0, colon).trim();
+    const value = line.slice(colon + 1);
+    if (isCloudflareBulkHeader(name, value)) {
+      throw new CloudflareEmailError('reject', 'CLOUDFLARE_TRANSACTIONAL_ONLY', CLOUDFLARE_TRANSACTIONAL_ONLY_MESSAGE, {
+        providerCalled: false,
+        header: name.slice(0, 100),
+      });
+    }
+  }
+}
 
 const X_HEADER_PATTERN = /^X-[A-Za-z0-9\-_]+$/i;
 
@@ -150,7 +228,7 @@ export function parseFormattedSender(formatted: string | undefined): { email: st
   if (display.startsWith('"') && display.endsWith('"') && display.length >= 2) {
     display = display.slice(1, -1).replace(/\\(["\\])/g, '$1');
   }
-  display = decodeWords(display).replace(/\s+/g, ' ').trim();
+  display = decodeWords(display).replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
   return display ? { email, name: display } : { email };
 }
 
@@ -169,6 +247,12 @@ export function filterCloudflareHeaders(
     if (!name) continue;
     const lower = name.toLowerCase();
     if (STRIPPED_HEADERS.has(lower) || lower.startsWith('arc-')) continue;
+    if (isCloudflareBulkHeader(name, value)) {
+      throw new CloudflareEmailError('reject', 'CLOUDFLARE_TRANSACTIONAL_ONLY', CLOUDFLARE_TRANSACTIONAL_ONLY_MESSAGE, {
+        providerCalled: false,
+        header: name.slice(0, 100),
+      });
+    }
     const isX = X_HEADER_PATTERN.test(name);
     if (!isX && !ALLOWED_NON_X_HEADERS.has(lower)) {
       if (mode === 'drop-unsupported') continue;
@@ -180,25 +264,29 @@ export function filterCloudflareHeaders(
     const nameBytes = utf8.encode(name).length;
     const valueBytes = utf8.encode(value).length;
     if (nameBytes > 100) {
+      if (mode === 'drop-unsupported') continue;
       throw new CloudflareEmailError('reject', 'E_HEADER_NAME_INVALID', 'Custom header name exceeds 100 bytes.', { providerCalled: false });
     }
-    if (valueBytes > 2048 || /[\r\n\0]/.test(value)) {
-      throw new CloudflareEmailError('reject', 'E_HEADER_VALUE_INVALID', 'Custom header value is invalid or exceeds 2048 bytes.', { providerCalled: false });
+    if (value.trim().length === 0 || valueBytes > 2048 || INVALID_HEADER_CONTROL_CHARS.test(value)) {
+      if (mode === 'drop-unsupported') continue;
+      throw new CloudflareEmailError('reject', 'E_HEADER_VALUE_INVALID', 'Custom header value is empty, contains control characters, or exceeds 2048 bytes.', { providerCalled: false });
     }
+    // Cloudflare counts `Name: Value\r\n` (+4 bytes per header) toward the 16 KiB combined header budget.
+    const entryBytes = nameBytes + valueBytes + 4;
     const prev = seenLower.get(lower);
-    if (prev) {
-      delete out[prev.key];
-      totalBytes -= prev.bytes;
-      if (prev.nonX) nonXCount--;
-    }
-    if (!isX && ++nonXCount > 20) {
+    const nextNonXCount = nonXCount - (prev?.nonX ? 1 : 0) + (isX ? 0 : 1);
+    const nextTotalBytes = totalBytes - (prev?.bytes ?? 0) + entryBytes;
+    if (nextNonXCount > 20) {
+      if (mode === 'drop-unsupported') continue;
       throw new CloudflareEmailError('reject', 'E_HEADERS_TOO_MANY', 'At most 20 non-X custom headers are allowed.', { providerCalled: false });
     }
-    const entryBytes = nameBytes + valueBytes;
-    totalBytes += entryBytes;
-    if (totalBytes > 16 * 1024) {
+    if (nextTotalBytes > 16 * 1024) {
+      if (mode === 'drop-unsupported') continue;
       throw new CloudflareEmailError('reject', 'E_HEADERS_TOO_LARGE', 'Combined custom headers exceed 16 KiB.', { providerCalled: false });
     }
+    if (prev) delete out[prev.key];
+    nonXCount = nextNonXCount;
+    totalBytes = nextTotalBytes;
     seenLower.set(lower, { key: name, bytes: entryBytes, nonX: !isX });
     out[name] = value;
   }
@@ -208,6 +296,12 @@ export function filterCloudflareHeaders(
 function normalizeContentId(value: string | undefined): string | undefined {
   const cleaned = value?.trim().replace(/^<|>$/g, '').trim();
   return cleaned || undefined;
+}
+
+function toUint8Array(data: Uint8Array | string | undefined): Uint8Array {
+  if (!data) return new Uint8Array(0);
+  if (typeof data === 'string') return utf8.encode(data);
+  return data;
 }
 
 function toBase64(data: Uint8Array | string | undefined): string {
@@ -294,6 +388,13 @@ async function sendViaWorkersBinding(
   input: SendEmailCommandInput,
 ): Promise<SendEmailCommandOutput> {
   const extracted = await extractStructuredFromInput(input);
+  const totalRecipients = extracted.to.length + extracted.cc.length + extracted.bcc.length;
+  if (totalRecipients >= BULK.recipients) {
+    throw new CloudflareEmailError('reject', 'CLOUDFLARE_TRANSACTIONAL_ONLY', CLOUDFLARE_TRANSACTIONAL_ONLY_MESSAGE, {
+      transport: 'workers_binding',
+      providerCalled: false,
+    });
+  }
   let payload: Record<string, unknown>;
   if (extracted.structured) {
     const m = extracted.structured;
@@ -301,7 +402,7 @@ async function sendViaWorkersBinding(
       const contentId = normalizeContentId(part.ContentId);
       const disposition = part.ContentDisposition === 'INLINE' && contentId ? ('inline' as const) : ('attachment' as const);
       return {
-        content: toBase64(part.RawContent),
+        content: toUint8Array(part.RawContent),
         filename: part.FileName ?? 'attachment',
         type: part.ContentType ?? 'application/octet-stream',
         disposition,
@@ -321,43 +422,89 @@ async function sendViaWorkersBinding(
       ...(attachments.length ? { attachments } : {}),
     };
   } else {
-    // Parse raw RFC 5322 MIME into structured Workers SendEmail fields so multi-recipient
-    // and attachment messages work uniformly without requiring `cloudflare:email` in Node tests.
-    const parsed = await PostalMime.parse(extracted.rawBytes ?? new Uint8Array());
-    const parsedHeaders = filterCloudflareHeaders(
-      parsed.headers.map(h => ({ Name: h.key, Value: h.value })),
-      'drop-unsupported',
-    );
-    const parsedAttachments = (parsed.attachments ?? []).map(att => {
-      const contentId = normalizeContentId(att.contentId);
-      const disposition = att.disposition === 'inline' && contentId ? ('inline' as const) : ('attachment' as const);
-      const bytes = att.content instanceof ArrayBuffer ? new Uint8Array(att.content) : typeof att.content === 'string' ? utf8.encode(att.content) : new Uint8Array(att.content);
-      return {
-        content: toBase64(bytes),
-        filename: att.filename || 'attachment',
-        type: att.mimeType || 'application/octet-stream',
-        disposition,
-        ...(disposition === 'inline' && contentId ? { contentId } : {}),
+    const scrubbedRaw = stripBlindRecipients(extracted.rawBytes ?? new Uint8Array());
+    assertCloudflareRawBulkSafe(scrubbedRaw);
+    const recipients = [...extracted.to, ...extracted.cc, ...extracted.bcc];
+    if (sealedMime(scrubbedRaw)) {
+      if (recipients.length !== 1) {
+        throw new CloudflareEmailError(
+          'reject',
+          'CLOUDFLARE_SEALED_MIME_UNSUPPORTED',
+          'Workers send_email binding supports sealed S/MIME or PGP/MIME messages for a single recipient only; configure REST credentials for multi-recipient sealed MIME.',
+          { transport: 'workers_binding', providerCalled: false },
+        );
+      }
+      let EmailMessageCtor: (new (from: string, to: string, raw: ReadableStream | string) => unknown) | undefined;
+      try {
+        const cfEmailModule = 'cloudflare:email';
+        const mod = (await import(/* @vite-ignore */ cfEmailModule)) as { EmailMessage?: typeof EmailMessageCtor };
+        EmailMessageCtor = mod?.EmailMessage;
+      } catch {
+        EmailMessageCtor = undefined;
+      }
+      if (!EmailMessageCtor) {
+        throw new CloudflareEmailError(
+          'reject',
+          'CLOUDFLARE_SEALED_MIME_UNSUPPORTED',
+          'Sealed S/MIME or PGP/MIME messages cannot be flattened into structured Workers send_email fields without the cloudflare:email runtime module.',
+          { transport: 'workers_binding', providerCalled: false },
+        );
+      }
+      const rawStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(scrubbedRaw);
+          controller.close();
+        },
+      });
+      payload = new EmailMessageCtor(extracted.sender.email, recipients[0]!, rawStream) as Record<string, unknown>;
+    } else {
+      // Parse non-sealed raw RFC 5322 MIME into structured Workers SendEmail fields so multi-recipient
+      // and attachment messages work uniformly without requiring `cloudflare:email` in Node tests.
+      const parsed = await PostalMime.parse(scrubbedRaw);
+      if (!parsed.html && !parsed.text) {
+        throw new CloudflareEmailError(
+          'reject',
+          'CLOUDFLARE_INVALID_MESSAGE',
+          'Raw MIME message has no text or HTML body.',
+          { transport: 'workers_binding', providerCalled: false },
+        );
+      }
+      const parsedHeaders = filterCloudflareHeaders(
+        parsed.headers.map(h => ({ Name: h.key, Value: h.value })),
+        'drop-unsupported',
+      );
+      const parsedAttachments = (parsed.attachments ?? []).map(att => {
+        const contentId = normalizeContentId(att.contentId);
+        const disposition = att.disposition === 'inline' && contentId ? ('inline' as const) : ('attachment' as const);
+        const bytes = att.content instanceof ArrayBuffer ? new Uint8Array(att.content) : typeof att.content === 'string' ? utf8.encode(att.content) : new Uint8Array(att.content);
+        return {
+          content: bytes,
+          filename: att.filename || 'attachment',
+          type: att.mimeType || 'application/octet-stream',
+          disposition,
+          ...(disposition === 'inline' && contentId ? { contentId } : {}),
+        };
+      });
+      const parsedReplyTo = (parsed.replyTo ?? []).map(r => r.address).filter((a): a is string => Boolean(a));
+      const replyTo = input.ReplyToAddresses?.length ? input.ReplyToAddresses : parsedReplyTo;
+      const fromEmail = extracted.sender.email || parsed.from?.address || '';
+      const parsedFromName = parsed.from?.name && (!extracted.sender.email || parsed.from.address?.toLowerCase() === extracted.sender.email.toLowerCase())
+        ? parsed.from.name
+        : undefined;
+      const fromName = extracted.sender.name || parsedFromName;
+      payload = {
+        from: fromName ? { email: fromEmail, name: fromName } : fromEmail,
+        ...(extracted.to.length ? { to: extracted.to } : {}),
+        ...(extracted.cc.length ? { cc: extracted.cc } : {}),
+        ...(extracted.bcc.length ? { bcc: extracted.bcc } : {}),
+        ...(replyTo.length ? { replyTo: replyTo[0]! } : {}),
+        subject: parsed.subject ?? '',
+        ...(parsed.html ? { html: parsed.html } : {}),
+        ...(parsed.text ? { text: parsed.text } : {}),
+        ...(Object.keys(parsedHeaders).length ? { headers: parsedHeaders } : {}),
+        ...(parsedAttachments.length ? { attachments: parsedAttachments } : {}),
       };
-    });
-    const parsedReplyTo = (parsed.replyTo ?? []).map(r => r.address).filter((a): a is string => Boolean(a));
-    const replyTo = input.ReplyToAddresses?.length ? input.ReplyToAddresses : parsedReplyTo;
-    payload = {
-      from: extracted.sender.name
-        ? { email: extracted.sender.email, name: extracted.sender.name }
-        : parsed.from?.name && parsed.from?.address
-          ? { email: parsed.from.address, name: parsed.from.name }
-          : extracted.sender.email || parsed.from?.address || '',
-      ...(extracted.to.length ? { to: extracted.to } : {}),
-      ...(extracted.cc.length ? { cc: extracted.cc } : {}),
-      ...(extracted.bcc.length ? { bcc: extracted.bcc } : {}),
-      ...(replyTo.length ? { replyTo: replyTo[0]! } : {}),
-      subject: parsed.subject ?? '',
-      ...(parsed.html ? { html: parsed.html } : {}),
-      ...(parsed.text ? { text: parsed.text } : {}),
-      ...(Object.keys(parsedHeaders).length ? { headers: parsedHeaders } : {}),
-      ...(parsedAttachments.length ? { attachments: parsedAttachments } : {}),
-    };
+    }
   }
   let result: { messageId?: unknown };
   try {
@@ -401,6 +548,13 @@ async function sendViaRestApi(runtime: Runtime, input: SendEmailCommandInput): P
     );
   }
   const extracted = await extractStructuredFromInput(input);
+  const totalRecipients = extracted.to.length + extracted.cc.length + extracted.bcc.length;
+  if (totalRecipients >= BULK.recipients) {
+    throw new CloudflareEmailError('reject', 'CLOUDFLARE_TRANSACTIONAL_ONLY', CLOUDFLARE_TRANSACTIONAL_ONLY_MESSAGE, {
+      transport: 'rest_api',
+      providerCalled: false,
+    });
+  }
   let endpoint: string;
   let body: Record<string, unknown>;
   if (extracted.structured) {
@@ -422,7 +576,7 @@ async function sendViaRestApi(runtime: Runtime, input: SendEmailCommandInput): P
       ...(m.to.length ? { to: m.to } : {}),
       ...(m.cc.length ? { cc: m.cc } : {}),
       ...(m.bcc.length ? { bcc: m.bcc } : {}),
-      ...(m.replyTo.length ? { reply_to: m.replyTo.length === 1 ? m.replyTo[0]! : m.replyTo } : {}),
+      ...(m.replyTo.length ? { reply_to: m.replyTo[0]! } : {}),
       subject: m.subject,
       ...(m.html !== undefined ? { html: m.html } : {}),
       ...(m.text !== undefined ? { text: m.text } : {}),
@@ -430,11 +584,19 @@ async function sendViaRestApi(runtime: Runtime, input: SendEmailCommandInput): P
       ...(attachments.length ? { attachments } : {}),
     };
   } else {
+    const scrubbedRaw = stripBlindRecipients(extracted.rawBytes ?? new Uint8Array());
+    assertCloudflareRawBulkSafe(scrubbedRaw);
+    let mimeMessage: string;
+    try {
+      mimeMessage = new TextDecoder('utf-8', { fatal: true }).decode(scrubbedRaw);
+    } catch {
+      mimeMessage = Buffer.from(scrubbedRaw.buffer, scrubbedRaw.byteOffset, scrubbedRaw.byteLength).toString('latin1');
+    }
     endpoint = `${CLOUDFLARE_API_BASE}/accounts/${accountId}/email/sending/send_raw`;
     body = {
       from: extracted.sender.email,
       recipients: [...extracted.to, ...extracted.cc, ...extracted.bcc],
-      mime_message: new TextDecoder().decode(extracted.rawBytes ?? new Uint8Array()),
+      mime_message: mimeMessage,
     };
   }
 
@@ -503,7 +665,8 @@ async function sendViaRestApi(runtime: Runtime, input: SendEmailCommandInput): P
     }
     throw new CloudflareEmailError('provider_throttled', 'CLOUDFLARE_THROTTLED', safeMessage || 'Cloudflare rate limit exceeded', diagnostics);
   }
-  if (status === 401 || (status === 403 && (cfCode === 10000 || /authentication|unauthorized|invalid\s+.*token|expired\s+.*token/i.test(cfMessage)))) {
+  // 401 and token-auth 403 errors (10000 / 10102) back off as credential failures; 403 10105 (not_entitled) is deterministic.
+  if (status === 401 || (status === 403 && cfCode !== 10105 && (cfCode === 10000 || cfCode === 10102 || /unauthorized|invalid\s+.*token|expired\s+.*token/i.test(cfMessage)))) {
     throw new CloudflareEmailError('provider_throttled', 'CLOUDFLARE_CREDENTIALS_INVALID', safeMessage || 'Cloudflare API credentials are invalid or expired', diagnostics);
   }
   if (status === 409 && (cfCode === 10206 || /sending_not_ready|not ready|propagat/i.test(cfMessage))) {
@@ -515,7 +678,38 @@ async function sendViaRestApi(runtime: Runtime, input: SendEmailCommandInput): P
   if (!parsed || parsed.success === false) {
     throw new CloudflareEmailError('acceptance_unknown', 'CLOUDFLARE_ACCEPTANCE_UNKNOWN', 'Cloudflare returned a malformed or unsuccessful 2xx payload.', diagnostics);
   }
-  const messageId = typeof parsed.result?.message_id === 'string' ? parsed.result.message_id.trim() : '';
+  const resObj = parsed.result;
+  const messageId = typeof resObj?.message_id === 'string' ? resObj.message_id.trim() : '';
+  const delivered = Array.isArray(resObj?.delivered) ? resObj.delivered : undefined;
+  const queued = Array.isArray(resObj?.queued) ? resObj.queued : undefined;
+  const permanentBounces = Array.isArray(resObj?.permanent_bounces) ? resObj.permanent_bounces : [];
+  const suppressedRecipients = Array.isArray(resObj?.suppressed_recipients) ? resObj.suppressed_recipients : [];
+  const acceptedCount = (delivered?.length ?? 0) + (queued?.length ?? 0);
+  if (acceptedCount === 0 && (permanentBounces.length > 0 || suppressedRecipients.length > 0)) {
+    if (permanentBounces.length) {
+      throw new CloudflareEmailError('reject', 'CLOUDFLARE_PERMANENT_BOUNCE', 'Cloudflare synchronously rejected all recipients as permanent bounces.', {
+        ...diagnostics,
+        ...(messageId ? { messageId } : {}),
+        permanentBounces: permanentBounces.length,
+      });
+    }
+    if (suppressedRecipients.length) {
+      throw new CloudflareEmailError('reject', 'E_RECIPIENT_SUPPRESSED', 'Cloudflare synchronously suppressed all recipients.', {
+        ...diagnostics,
+        ...(messageId ? { messageId } : {}),
+        suppressedRecipients: suppressedRecipients.length,
+      });
+    }
+  } else if (permanentBounces.length || suppressedRecipients.length) {
+    log('warn', {
+      code: 'CLOUDFLARE_PARTIAL_RECIPIENT_REJECTION',
+      delivered: delivered?.length ?? 0,
+      queued: queued?.length ?? 0,
+      permanentBounces: permanentBounces.length,
+      suppressedRecipients: suppressedRecipients.length,
+      ...(cfRay ? { cfRay } : {}),
+    });
+  }
   if (!messageId) {
     throw new CloudflareEmailError('acceptance_unknown', 'CLOUDFLARE_ACCEPTANCE_UNKNOWN', 'Cloudflare 2xx response omitted result.message_id.', {
       ...diagnostics,
@@ -548,6 +742,7 @@ async function fetchCloudflareAccountQuota(runtime: Runtime): Promise<GetAccount
     const body = (await res.json()) as {
       success?: boolean;
       result?: {
+        quota?: { value?: number; unit?: string };
         daily_limit?: number;
         daily_used?: number;
         sent_last_24h?: number;
@@ -558,7 +753,11 @@ async function fetchCloudflareAccountQuota(runtime: Runtime): Promise<GetAccount
     if (!body?.success || !body.result) return fallback();
     const r = body.result;
     const maxRate = Number(r.rate_limit ?? r.per_second_limit ?? defaultRate);
-    const maxDaily = typeof r.daily_limit === 'number' && r.daily_limit > 0 ? r.daily_limit : -1;
+    const quotaDaily = r.quota?.unit === 'day' && typeof r.quota.value === 'number' && r.quota.value > 0
+      ? r.quota.value
+      : typeof r.daily_limit === 'number' && r.daily_limit > 0
+        ? r.daily_limit
+        : -1;
     const usedDaily = typeof (r.daily_used ?? r.sent_last_24h) === 'number' ? Number(r.daily_used ?? r.sent_last_24h) : 0;
     return {
       SendingEnabled: true,
@@ -566,7 +765,7 @@ async function fetchCloudflareAccountQuota(runtime: Runtime): Promise<GetAccount
       EnforcementStatus: 'HEALTHY',
       SendQuota: {
         MaxSendRate: Number.isFinite(maxRate) && maxRate > 0 ? maxRate : defaultRate,
-        Max24HourSend: maxDaily,
+        Max24HourSend: quotaDaily,
         SentLast24Hours: usedDaily,
       },
       PricingAttributes: { CurrentPlan: 'NONE' },

@@ -560,7 +560,7 @@ export function loadConfig(input: Record<string, unknown>, devWorker = isDevWork
     encryptionKey: deriveEncryptionKey(v.NIGHTMAIL_ROOT_SECRET),
     previousEncryptionKey: v.PREVIOUS_NIGHTMAIL_ROOT_SECRET ? deriveEncryptionKey(v.PREVIOUS_NIGHTMAIL_ROOT_SECRET) : v.ENCRYPTION_KEY,
     mailProvider: v.MAIL_PROVIDER,
-    ...(v.CLOUDFLARE_ACCOUNT_ID || v.CLOUDFLARE_EMAIL_API_TOKEN || v.CLOUDFLARE_INBOUND_SECRET
+    ...(v.MULTI_TENANT !== 'true' && v.MAIL_PROVIDER === 'cloudflare' && (v.CLOUDFLARE_ACCOUNT_ID || v.CLOUDFLARE_EMAIL_API_TOKEN || v.CLOUDFLARE_INBOUND_SECRET)
       ? { cloudflare: { accountId: v.CLOUDFLARE_ACCOUNT_ID, apiToken: v.CLOUDFLARE_EMAIL_API_TOKEN, inboundSecret: v.CLOUDFLARE_INBOUND_SECRET } }
       : {}),
     publicUrl: url.origin, linkHost, linkHosts, linkWarmup: v.NIGHTMAIL_LINK_WARMUP, linkedImages: (v.CAMPAIGN_IMAGES ?? (url.protocol === 'https:' ? 'linked' : 'embedded')) === 'linked', sesFeedbackUrl: v.SES_FEEDBACK_URL, regions, liveEnabled: v.ENABLE_LIVE_SES === 'true',

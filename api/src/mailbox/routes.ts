@@ -573,6 +573,7 @@ function registerAddresses(app: App) {
         const [pubRow] = await c.env.db.select().from(domains).where(and(eq(domains.workspaceId, value.workspaceId), eq(domains.name, publicHost), eq(domains.region, domain.region)));
         if (!pubRow) throw new ApiError(409, 'PUBLIC_DOMAIN_NOT_VERIFIED', `Add and verify ${publicHost} in this workspace first.`, 'publicAddress');
         const pubReady = await cloudflareDomainReadiness(c.env, value.workspaceId, pubRow, 'read');
+        if (pubReady.dnsStatus === 'unavailable') throw new ApiError(503, 'DNS_UNAVAILABLE', `Could not verify DNS records for ${publicHost}; retry shortly.`, 'publicAddress', true);
         if (!pubReady.verified) throw new ApiError(409, 'PUBLIC_DOMAIN_NOT_VERIFIED', `${publicHost} is not verified for Cloudflare Email Sending.`, 'publicAddress');
         if (pubReady.dkimStatus !== 'SUCCESS') throw new ApiError(409, 'PUBLIC_DOMAIN_DKIM_NOT_READY', `Publish and verify DKIM signing for ${publicHost}.`, 'publicAddress');
       } else {
@@ -698,8 +699,8 @@ import { endInbox, registerInboxes } from './inboxes/routes.js';
 import { registerMailObjects } from './object-route.js';
 import {registerMailGateway} from '../protocol/gateway.js';
 import {registerMxInbound} from '../protocol/mx.js';
-import { ingestCloudflareEmail, MAX_CLOUDFLARE_INBOUND_BYTES, verifyCloudflareInboundBody, verifyCloudflareInboundHeaders } from './ingest/cloudflare.js';
-import { withMemory } from '../core/isolate-memory.js';
+import { ingestCloudflareEmail, MAX_CLOUDFLARE_INBOUND_BYTES, readBoundedStream, verifyCloudflareInboundBody, verifyCloudflareInboundHeaders } from './ingest/cloudflare.js';
+import { reserveMemory, runInMemoryScope } from '../core/isolate-memory.js';
 import { notFound } from '../core/errors.js';
 export function registerMailbox(app: App) {
   registerRouting(app);
@@ -718,7 +719,9 @@ export function registerMailbox(app: App) {
   registerMailGateway(app);
   registerMxInbound(app);
   app.post('/v1/internal/cloudflare-inbound', async c => {
-    const secret = c.env.config.cloudflare?.inboundSecret;
+    const secret = !c.env.config.multiTenant && c.env.config.mailProvider === 'cloudflare'
+      ? c.env.config.cloudflare?.inboundSecret
+      : undefined;
     if (!secret) notFound('Endpoint');
     const rawFrom = c.req.header('x-cloudflare-inbound-from') ?? '';
     const rawTo = c.req.header('x-cloudflare-inbound-to') ?? '';
@@ -731,24 +734,43 @@ export function registerMailbox(app: App) {
       rawFrom,
       rawTo,
     );
-    const contentLength = Number(c.req.header('content-length'));
-    const reserveBytes = Number.isFinite(contentLength) && contentLength > 0
-      ? Math.min(contentLength, MAX_CLOUDFLARE_INBOUND_BYTES)
-      : 2 * 1024 * 1024;
-    const outcome = await withMemory(reserveBytes, async () => {
-      await boundRequestBody(c, MAX_CLOUDFLARE_INBOUND_BYTES);
-      const raw = new Uint8Array(await c.req.arrayBuffer());
+    const rawContentLength = c.req.header('content-length');
+    const hasContentLength = rawContentLength !== undefined && rawContentLength.trim() !== '';
+    const contentLength = hasContentLength ? Number(rawContentLength) : NaN;
+    if (hasContentLength && (!Number.isSafeInteger(contentLength) || contentLength < 0)) {
+      throw new ApiError(400, 'REQUEST_BODY_INVALID', 'Invalid Content-Length header.');
+    }
+    if (hasContentLength && contentLength > MAX_CLOUDFLARE_INBOUND_BYTES) {
+      throw new ApiError(413, 'REQUEST_TOO_LARGE', `Request exceeds the ${MAX_CLOUDFLARE_INBOUND_BYTES / 1024} KiB limit.`);
+    }
+    const reserveBytes = hasContentLength ? Math.max(1, contentLength) : MAX_CLOUDFLARE_INBOUND_BYTES;
+    const lease = await reserveMemory(reserveBytes, { route: 'cloudflare.inbound', signal: c.req.raw.signal });
+    let outcome: Awaited<ReturnType<typeof ingestCloudflareEmail>>;
+    try {
+      const raw = await readBoundedStream(
+        c.req.raw.body,
+        MAX_CLOUDFLARE_INBOUND_BYTES,
+        c.req.raw.signal,
+        hasContentLength ? contentLength : undefined,
+        hasContentLength,
+      );
+      if (!hasContentLength) lease.shrink(Math.max(1, raw.byteLength));
       if (!verifyCloudflareInboundBody(raw, verified.contentSha256)) {
         throw new ApiError(401, 'CLOUDFLARE_INBOUND_SIGNATURE_INVALID', 'The inbound message body does not match the signed digest.');
       }
-      return ingestCloudflareEmail(c.env, {
+      outcome = await runInMemoryScope(Math.max(1, raw.byteLength), () => ingestCloudflareEmail(c.env, {
         envelopeFrom: rawFrom,
         envelopeTo: verified.recipients,
         raw,
-      });
-    }, { route: 'cloudflare.inbound', signal: c.req.raw.signal });
+      }), () => lease.touch());
+    } finally {
+      lease.release();
+    }
     if (outcome.status === 'rejected') {
       throw new ApiError(422, 'CLOUDFLARE_INBOUND_REJECTED', outcome.rejectReason ?? 'Inbound message rejected.');
+    }
+    if (outcome.status === 'unmatched') {
+      throw new ApiError(422, 'CLOUDFLARE_INBOUND_UNMATCHED', 'Recipient domain is not configured for inbound receiving.');
     }
     return c.json({ ok: true as const, status: outcome.status, messageId: outcome.messageId, recipients: outcome.recipients }, 202);
   });

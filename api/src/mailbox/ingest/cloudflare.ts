@@ -1,6 +1,6 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { sql } from 'drizzle-orm';
-import { addressParser, type Email } from 'postal-mime';
+import { addressParser, decodeWords, type Email } from 'postal-mime';
 import { ApiError, databaseCodeOf, ModuleLoadError } from '../../core/errors.js';
 import { digest } from '../../core/http.js';
 import { wakeWebhooks } from '../../core/jobs.js';
@@ -24,7 +24,152 @@ export const MAX_CLOUDFLARE_INBOUND_BYTES = 40 * 1024 * 1024;
 export const CLOUDFLARE_INBOUND_SKEW_MS = 5 * 60_000;
 const MAX_ATTACHMENTS = 100;
 const BODY_LIMIT = 1_000_000;
+const RAW_HEADER_FIELD_LIMIT = 16 * 1024;
+const RAW_HEADER_BLOCK_LIMIT = 64 * 1024;
+const RAW_HEADER_COUNT_LIMIT = 512;
 const utf8 = new TextEncoder();
+const latin1 = new TextDecoder('latin1');
+
+/**
+ * Reads a ReadableStream into a single contiguous Uint8Array with a strict byte ceiling.
+ * When `expectedBytes` is provided (from Content-Length or ForwardableEmailMessage.rawSize),
+ * pre-allocates one exact buffer to avoid double-buffering peak memory on large messages.
+ */
+export async function readBoundedStream(
+  body: ReadableStream<Uint8Array> | null,
+  maxBytes: number,
+  signal?: AbortSignal,
+  expectedBytes?: number,
+  exactLength = false,
+  onGrow?: (bytes: number) => boolean,
+): Promise<Uint8Array> {
+  if (!body) {
+    if (exactLength && expectedBytes && expectedBytes > 0) {
+      throw new ApiError(400, 'REQUEST_BODY_INVALID', 'The body is shorter than its Content-Length.');
+    }
+    return new Uint8Array(0);
+  }
+  const reader = body.getReader();
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal?.addEventListener('abort', cancel, { once: true });
+  try {
+    if (signal?.aborted) { cancel(); throw signal.reason; }
+    if (expectedBytes !== undefined && Number.isSafeInteger(expectedBytes) && expectedBytes > 0 && expectedBytes <= maxBytes) {
+      const out = new Uint8Array(expectedBytes);
+      let offset = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        signal?.throwIfAborted();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        const nextTotal = offset + value.byteLength;
+        if (exactLength && nextTotal > expectedBytes) {
+          void reader.cancel().catch(() => {});
+          throw new ApiError(400, 'REQUEST_BODY_INVALID', 'The body is longer than its Content-Length.');
+        }
+        if (nextTotal > maxBytes) {
+          void reader.cancel().catch(() => {});
+          throw new ApiError(413, 'REQUEST_TOO_LARGE', `Request exceeds the ${maxBytes / 1024} KiB limit.`);
+        }
+        if (nextTotal > expectedBytes) {
+          // Uncommon: caller under-reported expectedBytes while still within maxBytes; verify memory growth if provided.
+          if (onGrow && !onGrow(nextTotal)) {
+            void reader.cancel().catch(() => {});
+            throw new ApiError(503, 'ISOLATE_MEMORY_BUSY', 'Server is temporarily busy buffering another large message.', undefined, true);
+          }
+          const tail: Uint8Array[] = [out.subarray(0, offset), value];
+          let total = nextTotal;
+          for (;;) {
+            const next = await reader.read();
+            signal?.throwIfAborted();
+            if (next.done) break;
+            if (!next.value || next.value.byteLength === 0) continue;
+            total += next.value.byteLength;
+            if (total > maxBytes) {
+              void reader.cancel().catch(() => {});
+              throw new ApiError(413, 'REQUEST_TOO_LARGE', `Request exceeds the ${maxBytes / 1024} KiB limit.`);
+            }
+            if (onGrow && !onGrow(total)) {
+              void reader.cancel().catch(() => {});
+              throw new ApiError(503, 'ISOLATE_MEMORY_BUSY', 'Server is temporarily busy buffering another large message.', undefined, true);
+            }
+            tail.push(next.value);
+          }
+          const grown = new Uint8Array(total);
+          let pos = 0;
+          for (const chunk of tail) { grown.set(chunk, pos); pos += chunk.byteLength; }
+          return grown;
+        }
+        out.set(value, offset);
+        offset = nextTotal;
+      }
+      if (exactLength && offset !== expectedBytes) {
+        throw new ApiError(400, 'REQUEST_BODY_INVALID', 'The body is shorter than its Content-Length.');
+      }
+      return offset === expectedBytes ? out : out.subarray(0, offset);
+    }
+
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      signal?.throwIfAborted();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (exactLength && expectedBytes !== undefined && total > expectedBytes) {
+        void reader.cancel().catch(() => {});
+        throw new ApiError(400, 'REQUEST_BODY_INVALID', 'The body is longer than its Content-Length.');
+      }
+      if (total > maxBytes) {
+        void reader.cancel().catch(() => {});
+        throw new ApiError(413, 'REQUEST_TOO_LARGE', `Request exceeds the ${maxBytes / 1024} KiB limit.`);
+      }
+      chunks.push(value);
+    }
+    if (exactLength && expectedBytes !== undefined && total !== expectedBytes) {
+      throw new ApiError(400, 'REQUEST_BODY_INVALID', 'The body length does not match its Content-Length.');
+    }
+    if (chunks.length === 0) return new Uint8Array(0);
+    if (chunks.length === 1) return chunks[0]!;
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return out;
+  } finally {
+    signal?.removeEventListener('abort', cancel);
+    reader.releaseLock();
+  }
+}
+
+/**
+ * Extracts unfolded top-level RFC 5322 headers from a bounded 64 KiB prefix of raw MIME bytes.
+ * Returns null if the header block exceeds 64 KiB without terminating, so callers can fail closed
+ * on virus/spam/DMARC checks even when full-body parsing is skipped (> 6 MiB or MIME limits).
+ */
+export function extractRawTopLevelHeaders(raw: Uint8Array): { key: string; value: string }[] | null {
+  const prefix = raw.subarray(0, Math.min(raw.byteLength, RAW_HEADER_BLOCK_LIMIT));
+  const text = latin1.decode(prefix);
+  const sep = text.search(/\r?\n\r?\n/);
+  if (sep < 0 && raw.byteLength > RAW_HEADER_BLOCK_LIMIT) return null;
+  const block = sep >= 0 ? text.slice(0, sep) : text;
+  const unfolded = block.replace(/\r?\n[ \t]+/g, ' ');
+  const headers: { key: string; value: string }[] = [];
+  for (const line of unfolded.split(/\r?\n/)) {
+    if (!line) continue;
+    const colon = line.indexOf(':');
+    if (colon <= 0) continue;
+    const key = line.slice(0, colon).trim().toLowerCase();
+    const value = line.slice(colon + 1).trim();
+    if (!key || utf8.encode(value).byteLength > RAW_HEADER_FIELD_LIMIT) continue;
+    headers.push({ key, value });
+    if (headers.length >= RAW_HEADER_COUNT_LIMIT) break;
+  }
+  return headers;
+}
 
 export type CloudflareInboundInput = {
   envelopeFrom: string;
@@ -60,42 +205,113 @@ function mapAuthToken(raw: string | undefined): 'PASS' | 'FAIL' | 'GRAY' | 'PROC
 }
 
 /**
- * Parses the top-most RFC 8601 Authentication-Results header when its leading authserv-id is
- * Cloudflare Email Routing (`mx.cloudflare.net` or `<host>.mx.cloudflare.net`) into Nightmail's
- * normalized SPF/DKIM/DMARC/spam/virus verdicts. Untrusted or lower headers are ignored so
- * senders cannot forge passing auth verdicts.
+ * Splits an RFC 8601 Authentication-Results header into semicolon-delimited clauses while
+ * stripping nested RFC 5322 comments and ignoring semicolons inside double-quoted strings.
+ * Returns null if quotes or comments are unbalanced.
  */
-export function parseAuthenticationResults(headers: readonly { key: string; value: string }[]): Verdicts {
+function splitAuthResultsClauses(raw: string): string[] | null {
+  const clauses: string[] = [];
+  let cur = '';
+  let depth = 0;
+  let quote = false;
+  let esc = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (esc) {
+      if (depth === 0 && !quote) cur += ch;
+      esc = false;
+      continue;
+    }
+    if (ch === '\\' && (quote || depth > 0)) {
+      esc = true;
+      continue;
+    }
+    if (depth === 0 && ch === '"') {
+      quote = !quote;
+      // Replace quoted content with whitespace so property values never match method=result tokens.
+      if (!quote) cur += ' ';
+      continue;
+    }
+    if (quote) continue;
+    if (ch === '(') {
+      if (depth === 0) cur += ' ';
+      depth++;
+      continue;
+    }
+    if (ch === ')') {
+      if (depth === 0) return null;
+      depth--;
+      continue;
+    }
+    if (depth > 0) continue;
+    if (ch === ';') {
+      clauses.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  if (quote || depth !== 0 || esc) return null;
+  clauses.push(cur.trim());
+  return clauses;
+}
+
+type VerdictValue = 'PASS' | 'FAIL' | 'GRAY' | 'PROCESSING_FAILED';
+
+/**
+ * Merges duplicate method clauses fail-closed: FAIL overrides everything,
+ * PROCESSING_FAILED overrides GRAY/PASS, and PASS upgrades GRAY.
+ */
+function mergeVerdict(current: VerdictValue | undefined, next: VerdictValue | undefined): VerdictValue | undefined {
+  if (!next) return current;
+  if (!current) return next;
+  if (current === 'FAIL' || next === 'FAIL') return 'FAIL';
+  if (current === 'PROCESSING_FAILED' || next === 'PROCESSING_FAILED') return 'PROCESSING_FAILED';
+  if (current === 'PASS' || next === 'PASS') return 'PASS';
+  return 'GRAY';
+}
+
+/**
+ * Parses the top-most RFC 8601 Authentication-Results header when its leading authserv-id is
+ * Cloudflare Email Routing (`mx.cloudflare.net` or `<host>.mx.cloudflare.net`, with optional
+ * RFC 8601 version) into Nightmail's normalized SPF/DKIM/DMARC/spam/virus verdicts.
+ * Untrusted, malformed, or lower headers are ignored so senders cannot forge passing auth verdicts.
+ * When `headers` is null (e.g. an unterminated >64 KiB header block), fails closed without defaulting
+ * spam/virus to PASS.
+ */
+export function parseAuthenticationResults(headers: readonly { key: string; value: string }[] | null): Verdicts {
+  if (!headers) {
+    return { spf: 'GRAY', dkim: 'GRAY', dmarc: 'GRAY', spam: 'GRAY', virus: 'GRAY' };
+  }
   const topAuth = headers.find(h => h.key.toLowerCase() === 'authentication-results');
-  let spf: string | undefined;
-  let dkim: string | undefined;
-  let dmarc: string | undefined;
-  let spamVerdict: string | undefined;
-  let virusVerdict: string | undefined;
+  let spf: VerdictValue | undefined;
+  let dkim: VerdictValue | undefined;
+  let dmarc: VerdictValue | undefined;
+  let spamVerdict: VerdictValue | undefined;
+  let virusVerdict: VerdictValue | undefined;
   if (topAuth) {
-    // Strip RFC 5322 parenthesized comments before checking authserv-id and method=result clauses.
-    const cleaned = topAuth.value.replace(/\([^()]*\)/g, ' ');
-    const parts = cleaned.split(';');
-    const authservId = parts[0]?.trim().toLowerCase() ?? '';
-    if (/^(?:[a-z0-9-]+\.)?mx\.cloudflare\.net$/.test(authservId)) {
+    const parts = splitAuthResultsClauses(topAuth.value);
+    const authservId = parts?.[0]?.trim().toLowerCase() ?? '';
+    if (parts && /^(?:[a-z0-9-]+\.)?mx\.cloudflare\.net(?:\s+\d+)?$/.test(authservId)) {
       for (const clause of parts.slice(1)) {
-        const m = /\b(spf|dkim|dmarc|spam|virus)\s*=\s*([a-z0-9_-]+)/i.exec(clause);
+        const m = /^\s*(spf|dkim|dmarc|spam|virus)(?:\/\d+)?\s*=\s*([a-z0-9_-]+)(?=\s|$)/i.exec(clause);
         if (!m) continue;
         const method = m[1]!.toLowerCase(), mapped = mapAuthToken(m[2]);
-        if (method === 'spf' && !spf) spf = mapped;
-        else if (method === 'dkim' && !dkim) dkim = mapped;
-        else if (method === 'dmarc') {
-          // An explicit dmarc=none is GRAY (no published DMARC policy), distinct from FAIL.
-          if (!dmarc) dmarc = mapped;
-        } else if (method === 'spam' && !spamVerdict) spamVerdict = mapped;
-        else if (method === 'virus' && !virusVerdict) virusVerdict = mapped;
+        if (method === 'spf') spf = mergeVerdict(spf, mapped);
+        else if (method === 'dkim') dkim = mergeVerdict(dkim, mapped);
+        else if (method === 'dmarc') dmarc = mergeVerdict(dmarc, mapped);
+        else if (method === 'spam') spamVerdict = mergeVerdict(spamVerdict, mapped);
+        else if (method === 'virus') virusVerdict = mergeVerdict(virusVerdict, mapped);
       }
     }
   }
-  const spamFlag = headers.find(h => h.key.toLowerCase() === 'x-spam-flag')?.value.trim().toLowerCase();
-  const cfSpam = headers.find(h => h.key.toLowerCase() === 'x-cloudflare-spam')?.value.trim().toLowerCase();
-  const spam = spamVerdict === 'FAIL' || spamFlag === 'yes' || spamFlag === 'true' || cfSpam === 'fail' ? 'FAIL' : 'PASS';
-  const virus = virusVerdict === 'FAIL' ? 'FAIL' : 'PASS';
+  const spamFlagged = headers.some(h => {
+    const k = h.key.toLowerCase();
+    const v = h.value.trim().toLowerCase();
+    return (k === 'x-spam-flag' && (v === 'yes' || v === 'true')) || (k === 'x-cloudflare-spam' && v === 'fail');
+  });
+  const spam: VerdictValue = spamFlagged ? 'FAIL' : (spamVerdict ?? 'PASS');
+  const virus: VerdictValue = virusVerdict ?? 'PASS';
   return {
     spf: spf ?? 'GRAY',
     dkim: dkim ?? 'GRAY',
@@ -105,7 +321,7 @@ export function parseAuthenticationResults(headers: readonly { key: string; valu
   };
 }
 
-function cloudflareAuthenticatedFrom(email: Email | null, address: string, envelopeFrom: string | null, verdicts: Verdicts): { verifiedFrom: boolean; replyAuthorVerified: boolean } {
+export function cloudflareAuthenticatedFrom(email: Email | null, address: string, envelopeFrom: string | null, verdicts: Verdicts): { verifiedFrom: boolean; replyAuthorVerified: boolean } {
   if (!email || !ADDRESS.test(address)) return { verifiedFrom: false, replyAuthorVerified: false };
   const fieldNameOk = email.headers.every(h => /^[\x21-\x39\x3b-\x7e]+$/.test(h.key));
   const fromHeaders = email.headers.filter(h => h.key === 'from');
@@ -117,16 +333,20 @@ function cloudflareAuthenticatedFrom(email: Email | null, address: string, envel
   const spfAligned = verdicts.spf === 'PASS' && ADDRESS.test(source) && source.split('@')[1] === domain;
   const dkimHeaders = email.headers.filter(h => h.key === 'dkim-signature').map(h => h.value);
   const dkimAligned = verdicts.dkim === 'PASS' && soleAlignedSignature(dkimHeaders, domain);
-  const replyAuthorVerified = verdicts.dmarc === 'PASS' || spfAligned || dkimAligned;
+  const dmarcPass = verdicts.dmarc === 'PASS';
+  const noDmarc = verdicts.dmarc === undefined || verdicts.dmarc === 'GRAY';
+  const replyAuthorVerified = dmarcPass || (noDmarc && (spfAligned || dkimAligned));
+  if (!dmarcPass && !(noDmarc && verdicts.dkim === 'PASS')) {
+    return { verifiedFrom: false, replyAuthorVerified };
+  }
   if (email.headers.filter(h => h.key === 'date').length !== 1) {
     return { verifiedFrom: false, replyAuthorVerified };
   }
-  const dmarcPass = verdicts.dmarc === 'PASS';
   if (dmarcPass && spfAligned) return { verifiedFrom: true, replyAuthorVerified };
-  if (dkimAligned && dkimHeaders.length === 1) {
+  if (dkimAligned && dkimHeaders.length === 1 && utf8.encode(dkimHeaders[0]!).byteLength <= RAW_HEADER_FIELD_LIMIT) {
     const tags = dkimHeaders[0]!.split(';').map(t => t.trim());
-    const signed = tags.find(t => /^h\s*=/i.test(t));
-    const names = signed ? /^h[ \t]*=[ \t]*(.+)$/i.exec(signed)?.[1]?.toLowerCase().split(':').map(n => n.trim()) : null;
+    const signed = tags.filter(t => /^h\s*=/i.test(t));
+    const names = signed.length === 1 ? /^h[ \t]*=[ \t]*(.+)$/i.exec(signed[0]!)?.[1]?.toLowerCase().split(':').map(n => n.trim()) : null;
     if (names?.includes('from') && names.includes('date')) return { verifiedFrom: true, replyAuthorVerified };
   }
   return { verifiedFrom: false, replyAuthorVerified };
@@ -135,10 +355,10 @@ function cloudflareAuthenticatedFrom(email: Email | null, address: string, envel
 const cap = (value: string | undefined | null) =>
   value && value.length > BODY_LIMIT ? { value: value.slice(0, BODY_LIMIT), truncated: true } : { value: value ?? null, truncated: false };
 
-function isAutomatedMessage(email: Email | null, fromAddress: string): boolean {
+function isAutomatedMessage(headers: readonly { key: string; value: string }[] | null, fromAddress: string): boolean {
   if (/^(?:mailer-daemon|postmaster)@/i.test(fromAddress)) return true;
-  if (!email) return false;
-  const get = (k: string) => email.headers.find(h => h.key === k)?.value.trim().toLowerCase() ?? '';
+  if (!headers) return false;
+  const get = (k: string) => headers.find(h => h.key.toLowerCase() === k)?.value.trim().toLowerCase() ?? '';
   const auto = get('auto-submitted').split(';')[0]!.trim();
   if (auto && auto !== 'no') return true;
   const prec = get('precedence').split(';')[0]!.trim();
@@ -208,9 +428,12 @@ export async function ingestCloudflareEmail(runtime: Runtime, input: CloudflareI
   const scrubbed = stripBlindRecipients(input.raw, true);
   const large = scrubbed.byteLength > PARSE_LIMIT;
   const email = large ? null : await parseInboundMime(scrubbed);
-  const rawHeaders = email?.headers ?? [];
-  const verdicts = parseAuthenticationResults(rawHeaders);
-  if (verdicts.virus === 'FAIL') {
+  // Always parse bounded top-level RFC 5322 headers even when full-body parsing is skipped (> 6 MiB or MIME limits)
+  // so virus, spam, DMARC, automated-message, and threading checks never fail open.
+  const topHeaders = email ? email.headers : extractRawTopLevelHeaders(scrubbed);
+  const headerOf = (k: string) => topHeaders?.find(h => h.key.toLowerCase() === k)?.value;
+  const verdicts = parseAuthenticationResults(topHeaders);
+  if (verdicts.virus !== 'PASS') {
     return { status: 'rejected', workspaceId: targets[0]!.workspaceId, messageId: null, recipients, rejectReason: 'Message rejected by virus policy.' };
   }
 
@@ -219,14 +442,19 @@ export async function ingestCloudflareEmail(runtime: Runtime, input: CloudflareI
     : new Date().toISOString();
   const envelopeFrom = input.envelopeFrom ? input.envelopeFrom.trim().toLowerCase() : null;
   const fallbackFrom = envelopeFrom && envelopeFrom.includes('@') ? envelopeFrom : '';
-  const parsedFrom = flatten(email?.from)[0] ?? (fallbackFrom ? flatten(addressParser(fallbackFrom))[0] : undefined) ?? { name: null, address: fallbackFrom };
+  const rawFromHeader = !email ? headerOf('from') : undefined;
+  const parsedFrom = flatten(email?.from)[0]
+    ?? (rawFromHeader ? flatten(addressParser(rawFromHeader))[0] : undefined)
+    ?? (fallbackFrom ? flatten(addressParser(fallbackFrom))[0] : undefined)
+    ?? { name: null, address: fallbackFrom };
 
   let lastOutcome: CloudflareInboundOutcome = { status: 'unmatched', workspaceId: null, messageId: null, recipients };
 
   for (const target of targets) {
     const wid = target.workspaceId;
+    const sortedRecipients = [...target.recipients].sort();
     const rawHash = createHash('sha256')
-      .update(`${wid}\n${target.recipients.join(',')}\n`, 'utf8')
+      .update(`${wid}\n${sortedRecipients.join(',')}\n`, 'utf8')
       .update(scrubbed)
       .digest('hex');
     const sesMessageId = `cf-${rawHash.slice(0, 40)}`;
@@ -236,32 +464,32 @@ export async function ingestCloudflareEmail(runtime: Runtime, input: CloudflareI
 
     // Retry once on 40001 if inbox ownership or retention changed mid-flight.
     for (let attempt = 0; attempt < 2; attempt++) {
-      const routeInfo = await loadWorkspaceRouting(runtime, wid, target.recipients);
+      const routeInfo = await loadWorkspaceRouting(runtime, wid, sortedRecipients);
       const spam = verdicts.spam !== 'PASS';
       if (spam && routeInfo.spamPolicy === 'quarantine') {
         await runtime.db.insert(mailReceipts).values({
           workspaceId: wid, sesMessageId, region: target.region, bucket, objectKey: `quarantine/${sesMessageId}`,
-          recipients: target.recipients, notification: { provider: 'cloudflare', envelopeFrom }, status: 'failed', error: 'MAILBOX_SPAM_QUARANTINED', processedAt: new Date().toISOString(),
+          recipients: sortedRecipients, notification: { provider: 'cloudflare', envelopeFrom }, status: 'failed', error: 'MAILBOX_SPAM_QUARANTINED', processedAt: new Date().toISOString(),
         }).onConflictDoNothing();
-        lastOutcome = { status: 'dropped', workspaceId: wid, messageId: null, recipients: target.recipients };
+        lastOutcome = { status: 'dropped', workspaceId: wid, messageId: null, recipients: sortedRecipients };
         break;
       }
       if (routeInfo.delivery?.drop) {
         await runtime.db.insert(mailReceipts).values({
           workspaceId: wid, sesMessageId, region: target.region, bucket, objectKey: `dropped/${sesMessageId}`,
-          recipients: target.recipients, notification: { provider: 'cloudflare', envelopeFrom }, status: 'processed', error: 'EPHEMERAL_RETIRED', processedAt: new Date().toISOString(),
+          recipients: sortedRecipients, notification: { provider: 'cloudflare', envelopeFrom }, status: 'processed', error: 'EPHEMERAL_RETIRED', processedAt: new Date().toISOString(),
         }).onConflictDoNothing();
-        lastOutcome = { status: 'dropped', workspaceId: wid, messageId: null, recipients: target.recipients };
+        lastOutcome = { status: 'dropped', workspaceId: wid, messageId: null, recipients: sortedRecipients };
         break;
       }
 
-      let plan = routeInfo.routing ? matchRouting(routeInfo.routing, target.recipients, spam, verdicts.dmarc ?? '', receivedAt) : null;
+      let plan = routeInfo.routing ? matchRouting(routeInfo.routing, sortedRecipients, spam, verdicts.dmarc ?? '', receivedAt) : null;
       if (plan?.recipients.length && !plan.grants?.length && plan.recipients.every(r => r.dropped)) {
         await runtime.db.insert(mailReceipts).values({
           workspaceId: wid, sesMessageId, region: target.region, bucket, objectKey: `dropped/${sesMessageId}`,
-          recipients: target.recipients, notification: { provider: 'cloudflare', envelopeFrom }, status: 'processed', processedAt: new Date().toISOString(),
+          recipients: sortedRecipients, notification: { provider: 'cloudflare', envelopeFrom }, status: 'processed', processedAt: new Date().toISOString(),
         }).onConflictDoNothing();
-        lastOutcome = { status: 'dropped', workspaceId: wid, messageId: null, recipients: target.recipients };
+        lastOutcome = { status: 'dropped', workspaceId: wid, messageId: null, recipients: sortedRecipients };
         break;
       }
 
@@ -292,7 +520,7 @@ export async function ingestCloudflareEmail(runtime: Runtime, input: CloudflareI
         region: target.region,
         bucket,
         objectKey: rawKey,
-        recipients: target.recipients,
+        recipients: sortedRecipients,
         notification: { provider: 'cloudflare', envelopeFrom, receivedAt },
         status: 'pending',
       }).onConflictDoNothing();
@@ -300,23 +528,27 @@ export async function ingestCloudflareEmail(runtime: Runtime, input: CloudflareI
       const { rows: [existingReceipt] } = await runtime.db.execute<{ status: string }>(sql`
         SELECT status FROM mail_receipts WHERE workspace_id = ${wid} AND ses_message_id = ${sesMessageId}`);
       if (existingReceipt && existingReceipt.status !== 'pending') {
-        lastOutcome = { status: existingReceipt.status === 'processed' ? 'stored' : 'dropped', workspaceId: wid, messageId: messageRowId, recipients: target.recipients };
+        lastOutcome = { status: existingReceipt.status === 'processed' ? 'stored' : 'dropped', workspaceId: wid, messageId: messageRowId, recipients: sortedRecipients };
         break;
       }
+
+      const skipAttachments = (email?.attachments.length ?? 0) > MAX_ATTACHMENTS;
+      const parts = skipAttachments ? [] : email?.attachments ?? [];
+      const batch = await digest(JSON.stringify([messageRowId, receivedAt, sortedRecipients, bucket, lifecycle, prefixInbox ?? null, attempt]));
+      const ids = parts.length ? await Promise.all(parts.map(async (_, i) => `matt_${(await digest(`${messageRowId}:${i}`)).slice(0, 32)}`)) : [];
+      const attachmentKeys = ids.map(attId => mailKey(wid, lifecycle, prefixInbox, messageRowId, { batch, id: attId }));
+      // Register every written object (raw .eml + attachments) as a candidate before uploading so failed ingests,
+      // multi-recipient deduplication, or 40001 retries never orphan R2 or local: objects.
+      const candidateKeys = [rawKey, ...attachmentKeys];
+      await runtime.db.execute(sql`INSERT INTO mail_candidate_uploads(batch,workspace_id,ses_message_id,bucket,region,message_id,keys)
+        VALUES(${batch},${wid},${sesMessageId},${bucket},${target.region},${messageRowId},ARRAY(SELECT jsonb_array_elements_text(${JSON.stringify(candidateKeys)}::jsonb)))
+        ON CONFLICT(batch) DO UPDATE SET keys=excluded.keys, check_at=now()+interval '1 hour'`);
 
       // Upload scrubbed raw MIME and parsed attachments to R2 or local object store.
       await objects.put(rawKey, scrubbed, 'message/rfc822');
 
-      const skipAttachments = (email?.attachments.length ?? 0) > MAX_ATTACHMENTS;
-      const parts = skipAttachments ? [] : email?.attachments ?? [];
-      const batch = parts.length ? await digest(JSON.stringify([messageRowId, receivedAt, target.recipients, bucket])) : null;
       const attachments: (typeof mailAttachments.$inferInsert)[] = [];
-      if (parts.length && batch) {
-        const ids = await Promise.all(parts.map(async (_, i) => `matt_${(await digest(`${messageRowId}:${i}`)).slice(0, 32)}`));
-        const keys = ids.map(attId => mailKey(wid, lifecycle, prefixInbox, messageRowId, { batch, id: attId }));
-        await runtime.db.execute(sql`INSERT INTO mail_candidate_uploads(batch,workspace_id,ses_message_id,bucket,region,message_id,keys)
-          VALUES(${batch},${wid},${sesMessageId},${bucket},${target.region},${messageRowId},ARRAY(SELECT jsonb_array_elements_text(${JSON.stringify(keys)}::jsonb)))
-          ON CONFLICT(batch) DO UPDATE SET check_at=now()+interval '1 hour'`);
+      if (parts.length) {
         for (const [index, part] of parts.entries()) {
           const bytes = part.content instanceof ArrayBuffer
             ? new Uint8Array(part.content)
@@ -324,7 +556,7 @@ export async function ingestCloudflareEmail(runtime: Runtime, input: CloudflareI
               ? utf8.encode(part.content)
               : new Uint8Array(part.content.buffer, part.content.byteOffset, part.content.byteLength);
           const contentType = /^[\w.+-]+\/[\w.+-]+$/.test(part.mimeType) ? part.mimeType : 'application/octet-stream';
-          const key = keys[index]!;
+          const key = attachmentKeys[index]!;
           await objects.put(key, bytes, contentType);
           attachments.push({
             id: ids[index]!,
@@ -343,9 +575,10 @@ export async function ingestCloudflareEmail(runtime: Runtime, input: CloudflareI
       }
 
       const status = email ? 'received' : 'unparsed';
-      const refs = messageIdListCounted(email?.references);
+      const refs = messageIdListCounted(email?.references ?? headerOf('references'));
       const text = cap(email?.text), html = cap(email?.html);
-      const sentMs = email?.date ? Date.parse(email.date) : NaN;
+      const rawDate = email?.date ?? headerOf('date');
+      const sentMs = rawDate ? Date.parse(rawDate) : NaN;
       const sentAt = sentMs >= -62135596800000 && sentMs <= 253402300799999 ? new Date(sentMs).toISOString() : null;
       const toList = flatten(email?.to), ccList = flatten(email?.cc), replyToList = flatten(email?.replyTo);
       const msgVerdicts: Verdicts = { ...verdicts };
@@ -355,16 +588,17 @@ export async function ingestCloudflareEmail(runtime: Runtime, input: CloudflareI
       if (refs.count > INBOUND_ADDRESS_STORE_LIMIT) msgVerdicts.referencesCount = refs.count;
 
       const { verifiedFrom, replyAuthorVerified } = cloudflareAuthenticatedFrom(email, parsedFrom.address, envelopeFrom, msgVerdicts);
+      const rawSubject = email?.subject ?? (headerOf('subject') ? decodeWords(headerOf('subject')!) : '');
       const message: Incoming = {
         id: messageRowId,
         workspaceId: wid,
         direction: 'inbound',
         region: target.region,
         sesMessageId,
-        messageId: normalizeMessageId(email?.messageId),
-        inReplyTo: normalizeMessageId(email?.inReplyTo),
+        messageId: normalizeMessageId(email?.messageId ?? headerOf('message-id')),
+        inReplyTo: normalizeMessageId(email?.inReplyTo ?? headerOf('in-reply-to')),
         references: refs.items,
-        subject: (email?.subject ?? '').slice(0, 998),
+        subject: rawSubject.slice(0, 998),
         fromAddress: parsedFrom.address,
         fromName: parsedFrom.name,
         to: toList.slice(0, INBOUND_ADDRESS_STORE_LIMIT),
@@ -372,7 +606,7 @@ export async function ingestCloudflareEmail(runtime: Runtime, input: CloudflareI
         bcc: [],
         replyTo: replyToList.slice(0, INBOUND_ADDRESS_STORE_LIMIT),
         envelopeFrom,
-        envelopeTo: target.recipients,
+        envelopeTo: sortedRecipients,
         sentAt,
         receivedAt,
         text: text.value,
@@ -388,10 +622,10 @@ export async function ingestCloudflareEmail(runtime: Runtime, input: CloudflareI
         lifecycle,
         verdicts: msgVerdicts,
         spam,
-        automated: isAutomatedMessage(email, parsedFrom.address),
+        automated: isAutomatedMessage(topHeaders, parsedFrom.address),
         status,
       };
-      msgVerdicts.forwardEligible = forwardEligibility(message, email?.headers.map(h => h.key) ?? []);
+      msgVerdicts.forwardEligible = forwardEligibility(message, topHeaders?.map(h => h.key) ?? []);
 
       if (routeInfo.routing) Object.assign(msgVerdicts, { ritualVerified: replyAuthorVerified });
       if (routeInfo.routing?.programs) {
@@ -401,9 +635,17 @@ export async function ingestCloudflareEmail(runtime: Runtime, input: CloudflareI
         Object.assign(msgVerdicts, { ritualScores: evaluated.answers }, evaluated.omenCalls ? { omenCalls: evaluated.omenCalls } : {}, evaluated.acted.length ? { ritualsActed: evaluated.acted } : {});
       }
       if (lifecycle !== 'kept' && keptByPlan(plan)) {
+        const prevRawKey = rawKey;
         lifecycle = 'kept';
         rawKey = mailKey(wid, 'kept', null, messageRowId);
+        const promoBatch = await digest(JSON.stringify([messageRowId, 'kept', rawKey, attempt]));
+        await runtime.db.execute(sql`INSERT INTO mail_candidate_uploads(batch,workspace_id,ses_message_id,bucket,region,message_id,keys)
+          VALUES(${promoBatch},${wid},${sesMessageId},${bucket},${target.region},${messageRowId},ARRAY[${rawKey}])
+          ON CONFLICT(batch) DO UPDATE SET keys=excluded.keys, check_at=now()+interval '1 hour'`);
         await objects.put(rawKey, scrubbed, 'message/rfc822');
+        if (bucket === 'local:' && prevRawKey !== rawKey) {
+          await objects.delete([prevRawKey]).catch(() => {});
+        }
         Object.assign(message, { rawKey, lifecycle: 'kept' });
       }
 
@@ -424,11 +666,10 @@ export async function ingestCloudflareEmail(runtime: Runtime, input: CloudflareI
           policy: receivingPolicy(runtime.config),
           notice: storeNotice(runtime.inboxWake, wid, targetsToWake),
         });
-        await runtime.db.execute(sql`UPDATE mail_receipts SET committed_at = coalesce(committed_at, now()) WHERE workspace_id = ${wid} AND ses_message_id = ${sesMessageId}`);
         await runtime.inboxWake?.notify(wid, targetsToWake);
         await wakeWebhooks(runtime, stored.queued_count);
         log('info', { code: 'CLOUDFLARE_MESSAGE_INGESTED', workspaceId: wid, status, spam, bytes: scrubbed.byteLength, attachments: attachments.length });
-        lastOutcome = { status: 'stored', workspaceId: wid, messageId: messageRowId, recipients: target.recipients };
+        lastOutcome = { status: 'stored', workspaceId: wid, messageId: messageRowId, recipients: sortedRecipients };
         break;
       } catch (error) {
         if (error instanceof ModuleLoadError) throw error;

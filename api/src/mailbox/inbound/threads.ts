@@ -342,7 +342,7 @@ export async function signedUrl(runtime: Runtime,wid:string, kind:'raw'|'att', r
     // Nightmail-signed links stream from the R2 binding (or runtime.storage when MAIL_PROVIDER=cloudflare without R2); sandbox objects in local storage have none.
     if(bucket!==boundMailBucket(runtime) && !(bucket==='local:' && runtime.config.mailProvider==='cloudflare'))throw new ApiError(404,'MAILBOX_OBJECT_NOT_FOUND','The mail object was not found.');
     if(pendingArchive)await archiveMailboxFiles(runtime,wid,pendingArchive);
-    return mailObjectUrl(runtime,wid,key,filename??'attachment',kind==='raw'?'message/rfc822':'application/octet-stream',inbox);
+    return mailObjectUrl(runtime,wid,key,filename??'attachment',kind==='raw'?'message/rfc822':'application/octet-stream',inbox,bucket==='local:'?'local:':undefined);
   }
   const [[{ GetObjectCommand }, { getSignedUrl }], s3] = await Promise.all([loadS3Presign(), client ? Promise.resolve(client) : mailboxS3(runtime,wid,region,bucket)]);
   try {

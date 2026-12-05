@@ -131,7 +131,13 @@ async function sendOne(runtime: Runtime, item: Prepared): Promise<Outcome> {
   } catch (error) {
     if (error instanceof ModuleLoadError) throw error;
     if (isCloudflareEmailError(error)) {
-      if (error.classification === 'provider_throttled') return throttled(item, error.errorCode, error.diagnostics);
+      if (error.classification === 'provider_throttled') {
+        if (error.errorCode === 'CLOUDFLARE_CREDENTIALS_INVALID' || error.errorCode === 'CLOUDFLARE_CREDENTIALS_MISSING') {
+          const backoff = Math.min(300_000, 5000 * 2 ** Math.min(6, mail.dispatchVersion));
+          return { mail, type: 'provider_throttled', errorCode: error.errorCode, data: { code: error.errorCode, retryable: true, ...error.diagnostics }, requeueAt: new Date(Date.now() + backoff).toISOString() };
+        }
+        return throttled(item, error.errorCode, error.diagnostics);
+      }
       if (error.classification === 'daily_quota_exhausted') return dailyExhausted(mail, error.errorCode, error.diagnostics);
       if (error.classification === 'reject') return { mail, type: 'reject', errorCode: error.errorCode, data: { code: error.errorCode, retryable: false, ...error.diagnostics } };
       return { mail, type: 'acceptance_unknown', errorCode: error.errorCode, data: { code: error.errorCode, retryable: false, ...error.diagnostics } };
@@ -281,9 +287,20 @@ function pacedSender(gate: GateState, options: DispatcherOptions, pacing: Pacing
             gate.accountPauseAt=Date.now();gate.brakeUntil=gate.nextAllowedAt=Math.max(gate.nextAllowedAt,gate.accountPauseAt+300000);
             counters.paceRetryAt=gate.nextAllowedAt;
           } else if (outcome.data.providerCalled!==false && !paused) delete gate.accountPauseAt;
+          if (outcome.type === 'accepted') {
+            delete gate.dailyBlockStreak;
+          }
           if (isDailyQuotaCode(outcome.errorCode)) {
             const period = Math.max(options.accountId ? 1000 : 0, options.quotaRefreshMs ?? QUOTA_REFRESH_MS);
-            gate.refreshAt = gate.dailyBlockedUntil = Math.ceil(Math.max(Date.now() + period, gate.refreshAt ?? 0, gate.dailyBlockedUntil ?? 0));
+            // Cloudflare's limits endpoint exposes no sent_last_24h usage counter, so back off daily quota denials
+            // (5 min -> 15 min -> 60 min) instead of blasting every 60s.
+            let waitMs = period;
+            if (outcome.errorCode === 'CLOUDFLARE_DAILY_QUOTA_EXHAUSTED') {
+              const streak = gate.dailyBlockStreak ?? 0;
+              waitMs = Math.min(3_600_000, 300_000 * 3 ** Math.min(2, streak));
+              if ((gate.dailyBlockedUntil ?? 0) <= Date.now()) gate.dailyBlockStreak = streak + 1;
+            }
+            gate.refreshAt = gate.dailyBlockedUntil = Math.ceil(Math.max(Date.now() + waitMs, gate.refreshAt ?? 0, gate.dailyBlockedUntil ?? 0));
             outcome.requeueAt = new Date(gate.dailyBlockedUntil).toISOString(); counters.quotaRetryAt = gate.dailyBlockedUntil;
           }
           // Refused bulk mail goes again as SendEmail in a moment: the run says when, so an idle shard wakes for it. A whole call
@@ -479,7 +496,7 @@ async function recordBatch(base: Runtime,lane: Lane,outcomes: Outcome[]) {
   await lane.phase('record', () => recordOutcomes(base,outcomes));
   for (const outcome of outcomes) {
     logEmail(lane, outcome.mail, outcome.trace, outcome.type === 'dispatch_deferred' ? 'deferred' : outcome.type, outcome.errorCode ?? (typeof outcome.data.code === 'string' ? outcome.data.code : undefined));
-    if(outcome.type==='acceptance_unknown' || outcome.type==='provider_throttled' || outcome.errorCode==='SES_TENANT_SENDING_PAUSED') log(outcome.type==='acceptance_unknown' || outcome.errorCode==='SES_ACCOUNT_SENDING_PAUSED' || outcome.errorCode==='SES_CREDENTIALS_INVALID' ? 'error' : 'warn',{code:outcome.errorCode,region:outcome.mail.region,stream:outcome.mail.snapshot.kind});
+    if(outcome.type==='acceptance_unknown' || outcome.type==='provider_throttled' || outcome.errorCode==='SES_TENANT_SENDING_PAUSED') log(outcome.type==='acceptance_unknown' || outcome.errorCode==='SES_ACCOUNT_SENDING_PAUSED' || outcome.errorCode==='SES_CREDENTIALS_INVALID' || outcome.errorCode==='CLOUDFLARE_CREDENTIALS_INVALID' || outcome.errorCode==='CLOUDFLARE_CREDENTIALS_MISSING' ? 'error' : 'warn',{code:outcome.errorCode,region:outcome.mail.region,stream:outcome.mail.snapshot.kind});
     if (outcome.type === 'accepted') lane.counters.sent++; else if (requeued(outcome)) lane.counters.deferred++; else lane.counters.skipped++;
     if (outcome.mail.campaignId && !requeued(outcome)) lane.finishing.set(outcome.mail.campaignId, { workspace_id: outcome.mail.workspaceId, campaign_id: outcome.mail.campaignId });
   }

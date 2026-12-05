@@ -593,9 +593,20 @@ export async function recordOutcomes(runtime: Runtime, outcomes: Outcome[]) {
     ), copies AS (
       -- A forwarded copy's Amazon Message-ID, in the statement that records the acceptance: a reply to the copy can
       -- arrive before the mailbox sync runs, and is matched by this ID (mailbox/relay/replies.ts matchCopy).
-      UPDATE mail_forward_copies c SET ses_message_id = x.provider_id FROM input x
+      UPDATE mail_forward_copies c SET ses_message_id = btrim(x.provider_id, '<> ') FROM input x
       WHERE x.type = 'accepted' AND x.provider_id IS NOT NULL AND c.workspace_id = x.workspace_id AND c.email_id = x.email_id AND c.ses_message_id IS NULL
-    ), updated AS (
+    )${runtime.config.mailProvider === 'cloudflare' ? sql`, cf_message_ids AS (
+      -- Register Cloudflare outbound Message-IDs immediately on acceptance so replies arriving before the 1-minute
+      -- syncOutboundMessages cron attach to the existing thread (SES uses the .amazonses.com fallback in SQL).
+      INSERT INTO mail_message_ids(workspace_id, message_id, mail_message_id, thread_id)
+      SELECT mm.workspace_id,
+        CASE WHEN strpos(btrim(x.provider_id, '<> '), '@') > 0 THEN btrim(x.provider_id, '<> ')
+             ELSE btrim(x.provider_id, '<> ') || '@' || coalesce(nullif(lower(split_part(mm.from_address, '@', 2)), ''), 'cloudflare-email.net') END,
+        mm.id, mm.thread_id
+      FROM input x JOIN mail_messages mm ON mm.workspace_id = x.workspace_id AND mm.sending_email_id = x.email_id
+      WHERE x.type = 'accepted' AND x.provider_id IS NOT NULL AND mm.direction = 'outbound'
+      ON CONFLICT DO NOTHING
+    )` : sql``}, updated AS (
       UPDATE sending_emails e SET
         status = x.next_status, provider_id = coalesce(x.provider_id, e.provider_id),
         event_outcomes = e.event_outcomes | x.outcome_bit::smallint,
