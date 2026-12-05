@@ -221,7 +221,7 @@ const values = z.object({
   MAIL_PROVIDER: z.preprocess(v => v === '' ? undefined : v, z.enum(['ses', 'cloudflare']).default('ses')),
   CLOUDFLARE_ACCOUNT_ID: optional(z.string().trim().toLowerCase().regex(/^[0-9a-f]{32}$/)),
   CLOUDFLARE_EMAIL_API_TOKEN: optional(z.string().trim().min(10).max(500)),
-  CLOUDFLARE_INBOUND_SECRET: optional(z.string().min(16).max(512)),
+  CLOUDFLARE_INBOUND_SECRET: optional(z.string().min(32).max(512)),
   SES_FEEDBACK_URL: optional(z.string().url().max(2048)),
   DEFAULT_SES_REGION: z.string().regex(/^[a-z]{2}(?:-[a-z]+)+-\d$/).default('us-east-1'),
   ENABLE_LIVE_SES: z.enum(['true', 'false']).default('false'),
@@ -420,6 +420,9 @@ export function loadConfig(input: Record<string, unknown>, devWorker = isDevWork
   if (Boolean(v.ACCOUNT_CLIENT_ID) !== Boolean(v.ACCOUNT_CLIENT_PRIVATE_KEY)) throw new ApiError(503,'CONFIG_INVALID','Set both ACCOUNT_CLIENT_ID and ACCOUNT_CLIENT_PRIVATE_KEY.');
   if (v.MULTI_TENANT === 'true' && v.MAIL_PROVIDER === 'cloudflare') {
     throw new ApiError(503, 'CONFIG_INVALID', 'MAIL_PROVIDER=cloudflare is supported for self-hosted (MULTI_TENANT=false) installations only.');
+  }
+  if (Boolean(v.CLOUDFLARE_ACCOUNT_ID) !== Boolean(v.CLOUDFLARE_EMAIL_API_TOKEN)) {
+    throw new ApiError(503, 'CONFIG_INVALID', 'Set both CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_EMAIL_API_TOKEN.');
   }
   // Hosted sign-in and MCP accept only the account service's own methods (METHOD_ACR). A missing, empty or misspelled
   // value must stop the installation instead of silently accepting every authentication method.

@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import PostalMime from 'postal-mime';
+import PostalMime, { decodeWords } from 'postal-mime';
 import type { Attachment, GetAccountCommandOutput, SESv2Client, SendEmailCommandInput, SendEmailCommandOutput } from '@aws-sdk/client-sesv2';
 import { ApiError } from '../core/errors.js';
 import type { CloudflareEmailBinding, Runtime } from '../core/types.js';
@@ -141,14 +141,6 @@ function redactText(runtime: Runtime, value: string): string {
     .slice(0, 500);
 }
 
-function decodeRfc2047Word(encoded: string): string {
-  return encoded.replace(/=\?utf-8\?([bq])\?([^?]+)\?=/gi, (_, enc: string, body: string) => {
-    if (enc.toLowerCase() === 'b') return Buffer.from(body, 'base64').toString('utf8');
-    const qp = body.replace(/_/g, ' ').replace(/=([0-9A-Fa-f]{2})/g, (__, hex: string) => String.fromCharCode(parseInt(hex, 16)));
-    return qp;
-  });
-}
-
 export function parseFormattedSender(formatted: string | undefined): { email: string; name?: string } {
   const raw = (formatted ?? '').trim();
   const angle = /^(.*)<([^<>]+)>\s*$/.exec(raw);
@@ -158,15 +150,17 @@ export function parseFormattedSender(formatted: string | undefined): { email: st
   if (display.startsWith('"') && display.endsWith('"') && display.length >= 2) {
     display = display.slice(1, -1).replace(/\\(["\\])/g, '$1');
   }
-  display = decodeRfc2047Word(display).replace(/\s+/g, ' ').trim();
+  display = decodeWords(display).replace(/\s+/g, ' ').trim();
   return display ? { email, name: display } : { email };
 }
 
 export function filterCloudflareHeaders(
   headers: readonly { Name?: string; Value?: string }[] | undefined,
+  mode: 'strict' | 'drop-unsupported' = 'strict',
 ): Record<string, string> {
   const out: Record<string, string> = {};
   if (!headers?.length) return out;
+  const seenLower = new Map<string, { key: string; bytes: number; nonX: boolean }>();
   let nonXCount = 0;
   let totalBytes = 0;
   for (const item of headers) {
@@ -177,6 +171,7 @@ export function filterCloudflareHeaders(
     if (STRIPPED_HEADERS.has(lower) || lower.startsWith('arc-')) continue;
     const isX = X_HEADER_PATTERN.test(name);
     if (!isX && !ALLOWED_NON_X_HEADERS.has(lower)) {
+      if (mode === 'drop-unsupported') continue;
       throw new CloudflareEmailError('reject', 'E_HEADER_NOT_ALLOWED', `Header ${name} is not permitted by Cloudflare Email Sending.`, {
         providerCalled: false,
         header: name.slice(0, 100),
@@ -190,13 +185,21 @@ export function filterCloudflareHeaders(
     if (valueBytes > 2048 || /[\r\n\0]/.test(value)) {
       throw new CloudflareEmailError('reject', 'E_HEADER_VALUE_INVALID', 'Custom header value is invalid or exceeds 2048 bytes.', { providerCalled: false });
     }
+    const prev = seenLower.get(lower);
+    if (prev) {
+      delete out[prev.key];
+      totalBytes -= prev.bytes;
+      if (prev.nonX) nonXCount--;
+    }
     if (!isX && ++nonXCount > 20) {
       throw new CloudflareEmailError('reject', 'E_HEADERS_TOO_MANY', 'At most 20 non-X custom headers are allowed.', { providerCalled: false });
     }
-    totalBytes += nameBytes + valueBytes;
+    const entryBytes = nameBytes + valueBytes;
+    totalBytes += entryBytes;
     if (totalBytes > 16 * 1024) {
       throw new CloudflareEmailError('reject', 'E_HEADERS_TOO_LARGE', 'Combined custom headers exceed 16 KiB.', { providerCalled: false });
     }
+    seenLower.set(lower, { key: name, bytes: entryBytes, nonX: !isX });
     out[name] = value;
   }
   return out;
@@ -218,24 +221,25 @@ function classifyBindingError(runtime: Runtime, error: unknown): CloudflareEmail
   const code = typeof (error as { code?: unknown })?.code === 'string' ? (error as { code: string }).code : undefined;
   const name = typeof (error as { name?: unknown })?.name === 'string' ? (error as { name: string }).name : undefined;
   const rawMessage = error instanceof Error ? error.message : String(error ?? 'Cloudflare Email binding error');
+  const safeMessage = redactText(runtime, rawMessage) || 'Cloudflare Email binding error';
   const diagnostics: Record<string, unknown> = {
     transport: 'workers_binding',
     ...(code ? { cfErrorCode: code } : {}),
-    ...(rawMessage ? { providerMessage: redactText(runtime, rawMessage) } : {}),
+    ...(safeMessage ? { providerMessage: safeMessage } : {}),
   };
   if (code === 'E_DAILY_LIMIT_EXCEEDED') {
-    return new CloudflareEmailError('daily_quota_exhausted', 'CLOUDFLARE_DAILY_QUOTA_EXHAUSTED', rawMessage, diagnostics);
+    return new CloudflareEmailError('daily_quota_exhausted', 'CLOUDFLARE_DAILY_QUOTA_EXHAUSTED', safeMessage, diagnostics);
   }
   if (code && BINDING_THROTTLE_CODES.has(code)) {
-    return new CloudflareEmailError('provider_throttled', 'CLOUDFLARE_THROTTLED', rawMessage, diagnostics);
+    return new CloudflareEmailError('provider_throttled', 'CLOUDFLARE_THROTTLED', safeMessage, diagnostics);
   }
   if (error instanceof TypeError || name === 'TypeError') {
-    return new CloudflareEmailError('reject', 'CLOUDFLARE_INVALID_MESSAGE', rawMessage, diagnostics);
+    return new CloudflareEmailError('reject', 'CLOUDFLARE_INVALID_MESSAGE', safeMessage, diagnostics);
   }
   if (code && BINDING_REJECT_CODES.has(code)) {
-    return new CloudflareEmailError('reject', code, rawMessage, diagnostics);
+    return new CloudflareEmailError('reject', code, safeMessage, diagnostics);
   }
-  return new CloudflareEmailError('acceptance_unknown', 'CLOUDFLARE_ACCEPTANCE_UNKNOWN', rawMessage, diagnostics);
+  return new CloudflareEmailError('acceptance_unknown', 'CLOUDFLARE_ACCEPTANCE_UNKNOWN', safeMessage, diagnostics);
 }
 
 type PreparedStructuredMail = {
@@ -294,8 +298,8 @@ async function sendViaWorkersBinding(
   if (extracted.structured) {
     const m = extracted.structured;
     const attachments = m.attachments.map(part => {
-      const disposition = part.ContentDisposition === 'INLINE' ? ('inline' as const) : ('attachment' as const);
       const contentId = normalizeContentId(part.ContentId);
+      const disposition = part.ContentDisposition === 'INLINE' && contentId ? ('inline' as const) : ('attachment' as const);
       return {
         content: toBase64(part.RawContent),
         filename: part.FileName ?? 'attachment',
@@ -306,10 +310,10 @@ async function sendViaWorkersBinding(
     });
     payload = {
       from: m.sender.name ? { email: m.sender.email, name: m.sender.name } : m.sender.email,
-      to: m.to.length === 1 ? m.to[0]! : m.to,
-      ...(m.cc.length ? { cc: m.cc.length === 1 ? m.cc[0]! : m.cc } : {}),
-      ...(m.bcc.length ? { bcc: m.bcc.length === 1 ? m.bcc[0]! : m.bcc } : {}),
-      ...(m.replyTo.length ? { replyTo: m.replyTo.length === 1 ? m.replyTo[0]! : m.replyTo } : {}),
+      ...(m.to.length ? { to: m.to } : {}),
+      ...(m.cc.length ? { cc: m.cc } : {}),
+      ...(m.bcc.length ? { bcc: m.bcc } : {}),
+      ...(m.replyTo.length ? { replyTo: m.replyTo[0]! } : {}),
       subject: m.subject,
       ...(m.html !== undefined ? { html: m.html } : {}),
       ...(m.text !== undefined ? { text: m.text } : {}),
@@ -322,10 +326,11 @@ async function sendViaWorkersBinding(
     const parsed = await PostalMime.parse(extracted.rawBytes ?? new Uint8Array());
     const parsedHeaders = filterCloudflareHeaders(
       parsed.headers.map(h => ({ Name: h.key, Value: h.value })),
+      'drop-unsupported',
     );
     const parsedAttachments = (parsed.attachments ?? []).map(att => {
-      const disposition = att.disposition === 'inline' ? ('inline' as const) : ('attachment' as const);
       const contentId = normalizeContentId(att.contentId);
+      const disposition = att.disposition === 'inline' && contentId ? ('inline' as const) : ('attachment' as const);
       const bytes = att.content instanceof ArrayBuffer ? new Uint8Array(att.content) : typeof att.content === 'string' ? utf8.encode(att.content) : new Uint8Array(att.content);
       return {
         content: toBase64(bytes),
@@ -343,10 +348,10 @@ async function sendViaWorkersBinding(
         : parsed.from?.name && parsed.from?.address
           ? { email: parsed.from.address, name: parsed.from.name }
           : extracted.sender.email || parsed.from?.address || '',
-      to: extracted.to.length === 1 ? extracted.to[0]! : extracted.to,
-      ...(extracted.cc.length ? { cc: extracted.cc.length === 1 ? extracted.cc[0]! : extracted.cc } : {}),
-      ...(extracted.bcc.length ? { bcc: extracted.bcc.length === 1 ? extracted.bcc[0]! : extracted.bcc } : {}),
-      ...(replyTo.length ? { replyTo: replyTo.length === 1 ? replyTo[0]! : replyTo } : {}),
+      ...(extracted.to.length ? { to: extracted.to } : {}),
+      ...(extracted.cc.length ? { cc: extracted.cc } : {}),
+      ...(extracted.bcc.length ? { bcc: extracted.bcc } : {}),
+      ...(replyTo.length ? { replyTo: replyTo[0]! } : {}),
       subject: parsed.subject ?? '',
       ...(parsed.html ? { html: parsed.html } : {}),
       ...(parsed.text ? { text: parsed.text } : {}),
@@ -389,7 +394,7 @@ async function sendViaRestApi(runtime: Runtime, input: SendEmailCommandInput): P
   const apiToken = runtime.config.cloudflare?.apiToken;
   if (!accountId || !apiToken) {
     throw new CloudflareEmailError(
-      'reject',
+      'provider_throttled',
       'CLOUDFLARE_CREDENTIALS_MISSING',
       'Set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_EMAIL_API_TOKEN (or bind env.EMAIL on Workers) for MAIL_PROVIDER=cloudflare.',
       { providerCalled: false },
@@ -401,8 +406,8 @@ async function sendViaRestApi(runtime: Runtime, input: SendEmailCommandInput): P
   if (extracted.structured) {
     const m = extracted.structured;
     const attachments = m.attachments.map(part => {
-      const disposition = part.ContentDisposition === 'INLINE' ? ('inline' as const) : ('attachment' as const);
       const contentId = normalizeContentId(part.ContentId);
+      const disposition = part.ContentDisposition === 'INLINE' && contentId ? ('inline' as const) : ('attachment' as const);
       return {
         content: toBase64(part.RawContent),
         filename: part.FileName ?? 'attachment',
@@ -414,7 +419,7 @@ async function sendViaRestApi(runtime: Runtime, input: SendEmailCommandInput): P
     endpoint = `${CLOUDFLARE_API_BASE}/accounts/${accountId}/email/sending/send`;
     body = {
       from: m.sender.name ? { address: m.sender.email, name: m.sender.name } : m.sender.email,
-      to: m.to,
+      ...(m.to.length ? { to: m.to } : {}),
       ...(m.cc.length ? { cc: m.cc } : {}),
       ...(m.bcc.length ? { bcc: m.bcc } : {}),
       ...(m.replyTo.length ? { reply_to: m.replyTo.length === 1 ? m.replyTo[0]! : m.replyTo } : {}),
@@ -446,10 +451,11 @@ async function sendViaRestApi(runtime: Runtime, input: SendEmailCommandInput): P
     });
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error ?? 'Network failure');
-    throw new CloudflareEmailError('acceptance_unknown', 'CLOUDFLARE_ACCEPTANCE_UNKNOWN', msg, {
+    const safeMsg = redactText(runtime, msg) || 'Network failure';
+    throw new CloudflareEmailError('acceptance_unknown', 'CLOUDFLARE_ACCEPTANCE_UNKNOWN', safeMsg, {
       transport: 'rest_api',
       reason: 'TRANSPORT_ERROR',
-      providerMessage: redactText(runtime, msg),
+      providerMessage: safeMsg,
     });
   }
 
@@ -460,7 +466,8 @@ async function sendViaRestApi(runtime: Runtime, input: SendEmailCommandInput): P
     rawText = await response.text();
   } catch (error) {
     const msg = error instanceof Error ? error.message : 'Failed reading Cloudflare response body';
-    throw new CloudflareEmailError('acceptance_unknown', 'CLOUDFLARE_ACCEPTANCE_UNKNOWN', msg, {
+    const safeMsg = redactText(runtime, msg) || 'Failed reading Cloudflare response body';
+    throw new CloudflareEmailError('acceptance_unknown', 'CLOUDFLARE_ACCEPTANCE_UNKNOWN', safeMsg, {
       transport: 'rest_api',
       httpStatus: status,
       ...(cfRay ? { cfRay } : {}),
@@ -478,28 +485,32 @@ async function sendViaRestApi(runtime: Runtime, input: SendEmailCommandInput): P
   const firstErr = parsed?.errors?.[0];
   const cfCode = typeof firstErr?.code === 'number' ? firstErr.code : undefined;
   const cfMessage = typeof firstErr?.message === 'string' ? firstErr.message : rawText.slice(0, 300);
+  const safeMessage = redactText(runtime, cfMessage);
   const diagnostics: Record<string, unknown> = {
     transport: 'rest_api',
     httpStatus: status,
     ...(cfCode !== undefined ? { cfErrorCode: cfCode } : {}),
     ...(cfRay ? { cfRay } : {}),
-    ...(cfMessage ? { providerMessage: redactText(runtime, cfMessage) } : {}),
+    ...(safeMessage ? { providerMessage: safeMessage } : {}),
   };
 
-  if (status >= 500) {
-    throw new CloudflareEmailError('acceptance_unknown', 'CLOUDFLARE_ACCEPTANCE_UNKNOWN', cfMessage || `Cloudflare HTTP ${status}`, diagnostics);
+  if (status >= 500 || status === 408 || status < 200 || (status >= 300 && status < 400)) {
+    throw new CloudflareEmailError('acceptance_unknown', 'CLOUDFLARE_ACCEPTANCE_UNKNOWN', safeMessage || `Cloudflare HTTP ${status}`, diagnostics);
   }
   if (status === 429) {
     if (/daily\b.*\b(?:limit|quota)/i.test(cfMessage)) {
-      throw new CloudflareEmailError('daily_quota_exhausted', 'CLOUDFLARE_DAILY_QUOTA_EXHAUSTED', cfMessage || 'Cloudflare daily limit exceeded', diagnostics);
+      throw new CloudflareEmailError('daily_quota_exhausted', 'CLOUDFLARE_DAILY_QUOTA_EXHAUSTED', safeMessage || 'Cloudflare daily limit exceeded', diagnostics);
     }
-    throw new CloudflareEmailError('provider_throttled', 'CLOUDFLARE_THROTTLED', cfMessage || 'Cloudflare rate limit exceeded', diagnostics);
+    throw new CloudflareEmailError('provider_throttled', 'CLOUDFLARE_THROTTLED', safeMessage || 'Cloudflare rate limit exceeded', diagnostics);
+  }
+  if (status === 401 || (status === 403 && (cfCode === 10000 || /authentication|unauthorized|invalid\s+.*token|expired\s+.*token/i.test(cfMessage)))) {
+    throw new CloudflareEmailError('provider_throttled', 'CLOUDFLARE_CREDENTIALS_INVALID', safeMessage || 'Cloudflare API credentials are invalid or expired', diagnostics);
   }
   if (status === 409 && (cfCode === 10206 || /sending_not_ready|not ready|propagat/i.test(cfMessage))) {
-    throw new CloudflareEmailError('provider_throttled', 'CLOUDFLARE_THROTTLED', cfMessage || 'Cloudflare Email Sending not ready yet', diagnostics);
+    throw new CloudflareEmailError('provider_throttled', 'CLOUDFLARE_THROTTLED', safeMessage || 'Cloudflare Email Sending not ready yet', diagnostics);
   }
   if (status >= 400 && status < 500) {
-    throw new CloudflareEmailError('reject', cfCode ? `CLOUDFLARE_${cfCode}` : 'CLOUDFLARE_REJECTED', cfMessage || `Cloudflare rejected message (${status})`, diagnostics);
+    throw new CloudflareEmailError('reject', cfCode ? `CLOUDFLARE_${cfCode}` : 'CLOUDFLARE_REJECTED', safeMessage || `Cloudflare rejected message (${status})`, diagnostics);
   }
   if (!parsed || parsed.success === false) {
     throw new CloudflareEmailError('acceptance_unknown', 'CLOUDFLARE_ACCEPTANCE_UNKNOWN', 'Cloudflare returned a malformed or unsuccessful 2xx payload.', diagnostics);

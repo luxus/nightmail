@@ -698,7 +698,8 @@ import { endInbox, registerInboxes } from './inboxes/routes.js';
 import { registerMailObjects } from './object-route.js';
 import {registerMailGateway} from '../protocol/gateway.js';
 import {registerMxInbound} from '../protocol/mx.js';
-import { ingestCloudflareEmail, MAX_CLOUDFLARE_INBOUND_BYTES, precheckCloudflareInboundHeaders, verifyCloudflareInboundSignature } from './ingest/cloudflare.js';
+import { ingestCloudflareEmail, MAX_CLOUDFLARE_INBOUND_BYTES, verifyCloudflareInboundBody, verifyCloudflareInboundHeaders } from './ingest/cloudflare.js';
+import { withMemory } from '../core/isolate-memory.js';
 import { notFound } from '../core/errors.js';
 export function registerMailbox(app: App) {
   registerRouting(app);
@@ -721,28 +722,31 @@ export function registerMailbox(app: App) {
     if (!secret) notFound('Endpoint');
     const rawFrom = c.req.header('x-cloudflare-inbound-from') ?? '';
     const rawTo = c.req.header('x-cloudflare-inbound-to') ?? '';
-    const prechecked = precheckCloudflareInboundHeaders(
+    // Authenticate headers + body digest before reading or reserving memory for any body bytes.
+    const verified = verifyCloudflareInboundHeaders(
+      secret,
       c.req.header('x-cloudflare-inbound-timestamp'),
       c.req.header('x-cloudflare-inbound-signature'),
-      rawTo,
-    );
-    await boundRequestBody(c, MAX_CLOUDFLARE_INBOUND_BYTES);
-    const raw = new Uint8Array(await c.req.arrayBuffer());
-    const valid = await verifyCloudflareInboundSignature(
-      secret,
-      prechecked.timestamp,
-      prechecked.signature,
+      c.req.header('x-cloudflare-inbound-content-sha256'),
       rawFrom,
       rawTo,
-      raw,
     );
-    if (!valid) throw new ApiError(401, 'CLOUDFLARE_INBOUND_SIGNATURE_INVALID', 'The inbound HMAC-SHA256 signature is invalid.');
-    const outcome = await ingestCloudflareEmail(c.env, {
-      envelopeFrom: rawFrom,
-      envelopeTo: prechecked.recipients,
-      raw,
-      receivedAt: c.req.header('x-cloudflare-inbound-received-at'),
-    });
+    const contentLength = Number(c.req.header('content-length'));
+    const reserveBytes = Number.isFinite(contentLength) && contentLength > 0
+      ? Math.min(contentLength, MAX_CLOUDFLARE_INBOUND_BYTES)
+      : 2 * 1024 * 1024;
+    const outcome = await withMemory(reserveBytes, async () => {
+      await boundRequestBody(c, MAX_CLOUDFLARE_INBOUND_BYTES);
+      const raw = new Uint8Array(await c.req.arrayBuffer());
+      if (!verifyCloudflareInboundBody(raw, verified.contentSha256)) {
+        throw new ApiError(401, 'CLOUDFLARE_INBOUND_SIGNATURE_INVALID', 'The inbound message body does not match the signed digest.');
+      }
+      return ingestCloudflareEmail(c.env, {
+        envelopeFrom: rawFrom,
+        envelopeTo: verified.recipients,
+        raw,
+      });
+    }, { route: 'cloudflare.inbound', signal: c.req.raw.signal });
     if (outcome.status === 'rejected') {
       throw new ApiError(422, 'CLOUDFLARE_INBOUND_REJECTED', outcome.rejectReason ?? 'Inbound message rejected.');
     }

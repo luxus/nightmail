@@ -6,7 +6,7 @@ import { rowId, timedStep } from '../core/http.js';
 import type { Runtime, DbExecutor, Actor, Ctx, ServerTimings } from '../core/types.js';
 import { actorMailAccess, actor } from '../core/access.js';
 import { ApiError, ModuleLoadError } from '../core/errors.js';
-import { isSimulatedSes, getSes } from '../core/ses.js';
+import { assertCloudflareConfigured, isCloudflareMail, isSimulatedSes, getSes } from '../core/ses.js';
 import { cloudflareTransactionalOnlyError } from '../adapters/cloudflare-email.js';
 import { log } from '../log.js';
 import { countScreened } from '../core/states.js';
@@ -584,6 +584,7 @@ async function renderTemplates(runtime: Runtime, a: Actor, out: Outgoing[], batc
 export async function admitEmails(call: SendCall, a: Actor, input: SendRequest | { emails: SendRequest[] }, scheduledAt?: string, sealed = false, platformTestTo?: string, options: { postalAddress?: string } = {}) {
   const batch = 'emails' in input, mails = (batch ? input.emails : [input]).map(normalizeSender);
   if (call.runtime.config.mailProvider === 'cloudflare') {
+    if (isCloudflareMail(call.runtime)) assertCloudflareConfigured(call.runtime);
     const mktIdx = mails.findIndex(m => m.kind === 'marketing');
     if (mktIdx >= 0) throw cloudflareTransactionalOnlyError(batch ? `emails.${mktIdx}.kind` : 'kind');
     const bulkIdx = bulkFlags(mails).findIndex(Boolean);
@@ -634,7 +635,10 @@ async function relayedMessage(runtime: Runtime, input: RelayedMessage) {
   const parsed = ProtocolSendInput.safeParse({ ...fields, to: [...input.to, ...input.cc, ...input.bcc], cc: [], bcc: [] });
   if (!parsed.success) throw new ApiError(422, 'VALIDATION_FAILED', parsed.error.issues[0]?.message ?? 'Message fields are invalid.', parsed.error.issues.map(issue => issue.path.join('.')).filter(Boolean).join(', '));
   const out = await directMessages(runtime, [parsed.data], false), message = out[0]!;
-  if (runtime.config.mailProvider === 'cloudflare' && message.marketing) throw cloudflareTransactionalOnlyError();
+  if (runtime.config.mailProvider === 'cloudflare') {
+    if (isCloudflareMail(runtime)) assertCloudflareConfigured(runtime);
+    if (message.marketing) throw cloudflareTransactionalOnlyError();
+  }
   if (message.invalid) throw message.invalid;
   if (mime) passThrough(message.snapshot, mime, message.marketing);
   Object.assign(message.snapshot, { to: input.to, cc: input.cc, bcc: input.bcc, mailApp: true });
@@ -722,7 +726,10 @@ export async function queueMailboxEmail(runtime: Runtime, db: DbExecutor, held: 
   // tracked sends and SMTP submissions all arrive here): bulk mail is charged and held as marketing.
   const [isBulk] = bulkFlags([{ kind: 'transactional', to: request.to, cc: request.cc, bcc: request.bcc, subject: request.subject, html: request.html, text: request.text,
     headers: [...(parsed.data.headers ?? []), ...request.headers.map(h => ({ name: h.Name, value: h.Value }))] }]);
-  if (runtime.config.mailProvider === 'cloudflare' && isBulk) throw cloudflareTransactionalOnlyError();
+  if (runtime.config.mailProvider === 'cloudflare') {
+    if (isCloudflareMail(runtime)) assertCloudflareConfigured(runtime);
+    if (isBulk) throw cloudflareTransactionalOnlyError();
+  }
   const snapshot = await prepare(parsed.data, null);
   if (request.mime) passThrough(snapshot, request.mime, !!isBulk);
   const cfg = runtime.config, oversize = cfg.screen && !isSimulatedSes(runtime) && cfg.hostedScreen ? await screenRefusal(runtime, snapshot) : undefined;

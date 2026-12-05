@@ -25,6 +25,6 @@ This companion Cloudflare Email Worker forwards real inbound mail from **Cloudfl
 
 ## Security Contract
 
-- Every forwarded message is signed over `UTF8("${timestamp}\n${from}\n${to}\n") || rawMimeBytes` with `HMAC-SHA256(CLOUDFLARE_INBOUND_SECRET)`.
-- Nightmail rejects missing/invalid signatures (`401`), timestamps outside a 5-minute replay window (`401`), and returns `404` when `CLOUDFLARE_INBOUND_SECRET` is unset.
+- Every forwarded message sends `X-Cloudflare-Inbound-Content-Sha256` (`sha256Hex(rawMimeBytes)`) and signs `UTF8("${timestamp}\n${from}\n${to}\n${contentSha256}")` with `HMAC-SHA256(CLOUDFLARE_INBOUND_SECRET)`.
+- Nightmail verifies the timestamp window (5 minutes) and header HMAC before buffering the request body, rejects missing or invalid signatures (`401`), rejects body digest mismatches (`401`), and returns `404` when `CLOUDFLARE_INBOUND_SECRET` is unset.
 - Permanent policy rejections (`413` oversize > 40 MiB, `422` virus/recipient policy) call `message.setReject(...)` at SMTP time; transient `5xx` errors throw so Cloudflare retries delivery safely.

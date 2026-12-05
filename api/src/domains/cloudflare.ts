@@ -8,8 +8,8 @@ import { saveMailboxMx } from '../mailbox/setup.js';
 import { dmarcView, localDmarc } from './dmarc.js';
 import type { DomainRef, Readiness } from './hosted.js';
 import { dns, dohQuery, fqdn, txtText } from './public-dns.js';
+import { spfIncludesCloudflare } from './record-check.js';
 
-const CLOUDFLARE_API_BASE = 'https://api.cloudflare.com/client/v4';
 const DEFAULT_CF_MX_HOST = 'route1.mx.cloudflare.net';
 
 const KNOWN_MX_PROVIDERS: [RegExp, string][] = [
@@ -28,10 +28,6 @@ const KNOWN_MX_PROVIDERS: [RegExp, string][] = [
 
 export const isSelfHostedCloudflare = (runtime: Pick<Runtime, 'config'>) =>
   !runtime.config.multiTenant && runtime.config.mailProvider === 'cloudflare';
-
-/** An SPF record (`v=spf1 …`) passes mail Cloudflare Email Sending sends when it includes `_spf.mx.cloudflare.net`. */
-export const spfIncludesCloudflare = (record: string) =>
-  record.split(/\s+/).slice(1).some(term => /^\+?include:_spf\.mx\.cloudflare\.net$/i.test(term));
 
 export const isCloudflareRoutingMxHost = (host: string) =>
   /(?:^|\.)mx\.cloudflare\.net$/i.test(fqdn(host));
@@ -70,7 +66,7 @@ export async function ensureCloudflareMailboxRegion(
   }).onConflictDoUpdate({
     target: [mailboxRegions.workspaceId, mailboxRegions.region],
     set: {
-      bucket: sql`coalesce(${mailboxRegions.bucket}, ${bucket})`,
+      bucket: sql`CASE WHEN ${mailboxRegions.bucket} IS NULL OR ${mailboxRegions.bucket} = 'local:' THEN ${bucket} ELSE ${mailboxRegions.bucket} END`,
       updatedAt: now,
     },
   });
@@ -173,77 +169,6 @@ export async function checkCloudflareMx(domain: string, signal?: AbortSignal): P
   };
 }
 
-type CloudflareApiDomainStatus = {
-  verified: boolean;
-  dkimName?: string;
-  dkimValue?: string;
-};
-
-async function fetchCloudflareSendingStatus(
-  runtime: Runtime,
-  domain: string,
-  signal: AbortSignal,
-): Promise<CloudflareApiDomainStatus | null> {
-  const accountId = runtime.config.cloudflare?.accountId;
-  const apiToken = runtime.config.cloudflare?.apiToken;
-  if (!accountId || !apiToken) return null;
-  try {
-    const res = await fetch(
-      `${CLOUDFLARE_API_BASE}/accounts/${encodeURIComponent(accountId)}/email/sending/subdomains`,
-      {
-        method: 'GET',
-        headers: {
-          authorization: `Bearer ${apiToken}`,
-          accept: 'application/json',
-        },
-        signal,
-      },
-    );
-    if (!res.ok) {
-      await res.body?.cancel();
-      return null;
-    }
-    const parsed = await res.json().catch(() => null) as {
-      success?: boolean;
-      result?: unknown;
-    } | null;
-    if (!parsed?.success) return null;
-    const items = Array.isArray(parsed.result)
-      ? parsed.result
-      : parsed.result && typeof parsed.result === 'object' && Array.isArray((parsed.result as { subdomains?: unknown }).subdomains)
-        ? (parsed.result as { subdomains: unknown[] }).subdomains
-        : [];
-    const target = fqdn(domain);
-    const match = items.find((item): item is Record<string, unknown> => {
-      if (!item || typeof item !== 'object') return false;
-      const rec = item as Record<string, unknown>;
-      const candidate = typeof rec.name === 'string' ? fqdn(rec.name) : typeof rec.domain === 'string' ? fqdn(rec.domain) : '';
-      return candidate === target;
-    });
-    if (!match) return null;
-    const statusText = typeof match.status === 'string' ? match.status.toLowerCase() : '';
-    const verified = match.enabled === true || statusText === 'active' || statusText === 'verified' || statusText === 'ready';
-    let dkimName: string | undefined;
-    let dkimValue: string | undefined;
-    if (Array.isArray(match.dns_records)) {
-      for (const rr of match.dns_records) {
-        if (!rr || typeof rr !== 'object') continue;
-        const r = rr as Record<string, unknown>;
-        const rName = typeof r.name === 'string' ? fqdn(r.name) : '';
-        const rContent = typeof r.content === 'string' ? r.content : typeof r.value === 'string' ? r.value : '';
-        if (rName.includes('._domainkey.') && rContent) {
-          dkimName = rName;
-          dkimValue = rContent;
-          break;
-        }
-      }
-    }
-    return { verified, dkimName, dkimValue };
-  } catch {
-    return null;
-  }
-}
-
 async function safeTxtValues(name: string, signal: AbortSignal): Promise<string[]> {
   try {
     const out = await dns(name, 'TXT', signal);
@@ -300,23 +225,15 @@ export async function cloudflareDomainReadiness(
 
   const signal = AbortSignal.timeout(5000);
   const bounceHost = `cf-bounce.${row.name}`;
-  const defaultDkimHost = `cf-bounce._domainkey.${row.name}`;
+  const dkimHost = `cf-bounce._domainkey.${row.name}`;
 
-  const [apexTxt, bounceTxt, defaultDkimTxt, mx, apiStatus, dmarcObs] = await Promise.all([
+  const [apexTxt, bounceTxt, dkimValues, mx, dmarcObs] = await Promise.all([
     safeTxtValues(row.name, signal),
     safeTxtValues(bounceHost, signal),
-    safeTxtValues(defaultDkimHost, signal),
+    safeTxtValues(dkimHost, signal),
     checkCloudflareMx(row.name, signal),
-    fetchCloudflareSendingStatus(runtime, row.name, signal),
     mode === 'create' ? Promise.resolve(null) : localDmarc(row.name, bounceHost, mode === 'verify'),
   ]);
-
-  let dkimHost = apiStatus?.dkimName ?? defaultDkimHost;
-  let dkimValues = dkimHost === defaultDkimHost ? defaultDkimTxt : await safeTxtValues(dkimHost, signal);
-  if (!dkimValues.some(isValidDkimTxt) && apiStatus?.dkimName && apiStatus.dkimName !== defaultDkimHost && defaultDkimTxt.some(isValidDkimTxt)) {
-    dkimHost = defaultDkimHost;
-    dkimValues = defaultDkimTxt;
-  }
 
   const apexSpfMatches = apexTxt.filter(v => /^v=spf1(?:\s|$)/i.test(v));
   const bounceSpfMatches = bounceTxt.filter(v => /^v=spf1(?:\s|$)/i.test(v));
@@ -324,9 +241,9 @@ export async function cloudflareDomainReadiness(
   const bounceSpfReady = bounceSpfMatches.length === 1 && spfIncludesCloudflare(bounceSpfMatches[0]!);
   const spfReady = apexSpfReady || bounceSpfReady;
 
-  const matchedDkimValue = dkimValues.find(isValidDkimTxt) ?? apiStatus?.dkimValue;
-  const dkimReady = Boolean(apiStatus?.verified || (matchedDkimValue && isValidDkimTxt(matchedDkimValue)));
-  const sendingReady = Boolean(apiStatus?.verified || (spfReady && dkimReady));
+  const matchedDkimValue = dkimValues.find(isValidDkimTxt);
+  const dkimReady = Boolean(matchedDkimValue);
+  const sendingReady = spfReady && dkimReady;
 
   // Sync mailbox_domains state when Cloudflare Email Routing MX is active or already tracked.
   let effectiveStatus = stored.status;
