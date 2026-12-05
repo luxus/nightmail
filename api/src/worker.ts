@@ -172,10 +172,6 @@ const queueName = (env: Env, key: 'FEEDBACK_QUEUE_NAME' | 'FEEDBACK_PRIORITY_QUE
   const value: unknown = (env as unknown as Record<string, unknown>)[key];
   return typeof value === 'string' && value ? value : fallback;
 };
-const emailBindingOf = (env: Env): Runtime["cloudflareEmail"] => {
-  const candidate = (env as unknown as { EMAIL?: { send?: unknown } }).EMAIL;
-  return candidate && typeof candidate.send === "function" ? candidate as Runtime["cloudflareEmail"] : undefined;
-};
 /** Database connections for a drain of `concurrency` jobs plus the orchestration's own, within the six simultaneous
  *  outbound connections a Worker invocation may open. */
 const poolSize = (concurrency: number) => Math.min(6, concurrency + 2);

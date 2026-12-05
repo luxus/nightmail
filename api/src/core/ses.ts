@@ -12,6 +12,10 @@ export function region(runtime: Runtime, value: string) {
 // across requests. Node drains also receive a fresh resolved runtime.
 const sesClients = new WeakMap<Runtime, Map<string, SESv2Client>>();
 type ProviderRuntime = Pick<Runtime, 'config' | 'cloudflareEmail'>;
+export const emailBindingOf = (env: unknown): Runtime['cloudflareEmail'] => {
+  const candidate = (env as { EMAIL?: { send?: unknown } } | null | undefined)?.EMAIL;
+  return candidate && typeof candidate.send === 'function' ? candidate as Runtime['cloudflareEmail'] : undefined;
+};
 export const hasCloudflareSendTransport = (runtime: ProviderRuntime) =>
   Boolean(runtime.cloudflareEmail) || Boolean(runtime.config.cloudflare?.accountId && runtime.config.cloudflare?.apiToken);
 export function activeMailProvider(runtime: ProviderRuntime): ActiveMailProvider {

@@ -32,8 +32,8 @@ Verify that your zone publishes:
 | --- | --- | --- |
 | `MAIL_PROVIDER` | Workers & Docker | `ses` (default) or `cloudflare`. Supported on self-hosted (`MULTI_TENANT=false`) deployments. |
 | `ENABLE_LIVE_SES` | Workers & Docker | Keep `false` for local simulated testing. Setting `ENABLE_LIVE_SES=true` (or configuring Cloudflare Email settings/bindings under `MAIL_PROVIDER=cloudflare`) activates live Cloudflare Email Sending. |
-| `CLOUDFLARE_ACCOUNT_ID` | Docker (optional on Workers) | 32-character hex Cloudflare account ID. Required for HTTP REST sending in Node/Docker and optional API-assisted domain status checks. |
-| `CLOUDFLARE_EMAIL_API_TOKEN` | Docker (optional on Workers) | Cloudflare API credential with **Account -> Email Sending -> Edit** (and optional Read for subdomain checks). |
+| `CLOUDFLARE_ACCOUNT_ID` | Docker (optional on Workers) | 32-character hex Cloudflare account ID. Required with `CLOUDFLARE_EMAIL_API_TOKEN` for HTTP REST sending in Node/Docker. |
+| `CLOUDFLARE_EMAIL_API_TOKEN` | Docker (optional on Workers) | Cloudflare API token with **Account -> Email Sending -> Edit**. Must be set together with `CLOUDFLARE_ACCOUNT_ID`. |
 | `CLOUDFLARE_INBOUND_SECRET` | Docker bridge | Optional 32+ character shared HMAC key authenticating inbound deliveries from the companion Email Routing Worker to `POST /v1/internal/cloudflare-inbound`. When unset, the route returns `404`. |
 
 Check `GET /v1/me` after startup: `mailProvider` reports `"cloudflare"` and `simulated` reports `false` when live Cloudflare transport is active.
@@ -63,7 +63,7 @@ On Cloudflare Workers, Nightmail uses the native `send_email` Worker binding (`e
    }
    ```
 
-   Keep `"MAIL_STORE": "r2"` and `"MAIL_BUCKET": "nightmail-mail"` in `"vars"` so inbound raw MIME (with `Bcc` headers scrubbed) and attachments are stored in R2.
+   Keep `"NIGHTMAIL_MAIL_STORE": "r2"` and `"NIGHTMAIL_MAIL_BUCKET": "nightmail-mail"` in `"vars"` so inbound raw MIME (with `Bcc` headers scrubbed) and attachments are stored in R2.
 
 2. Configure your Worker installation variables (`NIGHTMAIL_ROOT_SECRET`, OIDC client settings), apply PostgreSQL migrations (`bun run migrate` from `api/`), and publish the Worker.
 
@@ -77,6 +77,6 @@ When Nightmail runs outside Cloudflare Workers (Docker Compose, VPS, or local de
 
 1. Copy `api/.env.example` to `api/.env` and configure `MAIL_PROVIDER=cloudflare`, `ENABLE_LIVE_SES=true`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_EMAIL_API_TOKEN`, and `CLOUDFLARE_INBOUND_SECRET`. Start `api` and `worker` (`src/server.ts` and `src/runner.ts`). No AWS credentials are required; keep private S3-compatible storage (MinIO or Cloudflare R2's S3 endpoint) configured for `runtime.storage`.
 
-2. Publish [`examples/cloudflare-inbound-worker/`](../examples/cloudflare-inbound-worker/README.md) with `NIGHTMAIL_ORIGIN` set to your Nightmail origin and the matching `CLOUDFLARE_INBOUND_SECRET` Worker binding, then route your domain's Email Routing rule to `nightmail-cloudflare-inbound`.
+2. Publish [`examples/cloudflare-inbound-worker/`](../examples/cloudflare-inbound-worker/README.md) with `NIGHTMAIL_BASE_URL` set to your Nightmail origin and the matching `CLOUDFLARE_INBOUND_SECRET` Worker secret, then route your domain's Email Routing rule to `nightmail-cloudflare-inbound-bridge`.
 
-The companion Worker buffers `message.raw` once, signs `timestamp + "\n" + from + "\n" + to + "\n" + sha256Hex(raw)` with HMAC-SHA256, and forwards the raw RFC 5322 message to `/v1/internal/cloudflare-inbound`. Nightmail verifies the signature in constant time within a 5-minute replay window, scrubs `Bcc` headers, parses MIME and `Authentication-Results` (`SPF`, `DKIM`, `DMARC`) with `postal-mime`, and routes messages into Nightmail addresses, agent inboxes, webhooks, rituals, and `/mcp` waiters.
+The companion Worker buffers `message.raw` once, computes `X-Cloudflare-Inbound-Content-Sha256` (`sha256Hex(raw)`), signs `timestamp + "\n" + from + "\n" + to + "\n" + sha256Hex(raw)` with HMAC-SHA256, and forwards the raw RFC 5322 message to `/v1/internal/cloudflare-inbound`. Nightmail verifies the header signature in constant time within a 5-minute replay window before reading the body, confirms the body digest, scrubs `Bcc` headers, parses MIME and top-most Cloudflare `Authentication-Results` (`SPF`, `DKIM`, `DMARC`) with `postal-mime`, and routes messages into Nightmail addresses, agent inboxes, webhooks, rituals, and `/mcp` waiters.

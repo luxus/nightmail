@@ -9,12 +9,12 @@ function hex(buffer: ArrayBuffer): string {
   return Array.from(new Uint8Array(buffer), b => b.toString(16).padStart(2, '0')).join('');
 }
 
-async function signInboundPayload(
+async function signInboundHeaders(
   secret: string,
   timestamp: string,
   from: string,
   to: string,
-  raw: Uint8Array,
+  contentSha256: string,
 ): Promise<string> {
   const key = await crypto.subtle.importKey(
     'raw',
@@ -23,11 +23,8 @@ async function signInboundPayload(
     false,
     ['sign'],
   );
-  const prefix = utf8.encode(`${timestamp}\n${from}\n${to}\n`);
-  const payload = new Uint8Array(prefix.byteLength + raw.byteLength);
-  payload.set(prefix, 0);
-  payload.set(raw, prefix.byteLength);
-  return `sha256=${hex(await crypto.subtle.sign('HMAC', key, payload))}`;
+  const signingInput = utf8.encode(`${timestamp}\n${from}\n${to}\n${contentSha256}`);
+  return `sha256=${hex(await crypto.subtle.sign('HMAC', key, signingInput))}`;
 }
 
 export default {
@@ -37,10 +34,11 @@ export default {
     }
     // ForwardableEmailMessage.raw is a single-use ReadableStream; buffer once.
     const raw = new Uint8Array(await new Response(message.raw).arrayBuffer());
+    const contentSha256 = hex(await crypto.subtle.digest('SHA-256', raw));
     const timestamp = String(Math.floor(Date.now() / 1000));
     const from = message.from ?? '';
     const to = message.to ?? '';
-    const signature = await signInboundPayload(env.CLOUDFLARE_INBOUND_SECRET, timestamp, from, to, raw);
+    const signature = await signInboundHeaders(env.CLOUDFLARE_INBOUND_SECRET, timestamp, from, to, contentSha256);
     const endpoint = new URL('/v1/internal/cloudflare-inbound', env.NIGHTMAIL_BASE_URL).toString();
 
     const response = await fetch(endpoint, {
@@ -51,6 +49,7 @@ export default {
         'x-cloudflare-inbound-timestamp': timestamp,
         'x-cloudflare-inbound-from': from,
         'x-cloudflare-inbound-to': to,
+        'x-cloudflare-inbound-content-sha256': contentSha256,
         'x-cloudflare-inbound-signature': signature,
       },
       body: raw,

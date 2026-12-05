@@ -1,4 +1,4 @@
-import { timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 import { addressParser, type Email } from 'postal-mime';
 import { ApiError, databaseCodeOf, ModuleLoadError } from '../../core/errors.js';
@@ -60,31 +60,36 @@ function mapAuthToken(raw: string | undefined): 'PASS' | 'FAIL' | 'GRAY' | 'PROC
 }
 
 /**
- * Parses RFC 8601 Authentication-Results headers added by Cloudflare Email Routing (`mx.cloudflare.net`
- * or the top-most Authentication-Results field) into Nightmail's normalized SPF/DKIM/DMARC/spam/virus verdicts.
+ * Parses the top-most RFC 8601 Authentication-Results header when its leading authserv-id is
+ * Cloudflare Email Routing (`mx.cloudflare.net` or `<host>.mx.cloudflare.net`) into Nightmail's
+ * normalized SPF/DKIM/DMARC/spam/virus verdicts. Untrusted or lower headers are ignored so
+ * senders cannot forge passing auth verdicts.
  */
 export function parseAuthenticationResults(headers: readonly { key: string; value: string }[]): Verdicts {
-  const authHeaders = headers.filter(h => h.key.toLowerCase() === 'authentication-results');
-  const preferred = authHeaders.find(h => /\bmx\.cloudflare\.net\b/i.test(h.value)) ?? authHeaders[0];
+  const topAuth = headers.find(h => h.key.toLowerCase() === 'authentication-results');
   let spf: string | undefined;
   let dkim: string | undefined;
   let dmarc: string | undefined;
   let spamVerdict: string | undefined;
   let virusVerdict: string | undefined;
-  if (preferred) {
-    // Strip RFC 5322 parenthesized comments before matching method=result clauses.
-    const cleaned = preferred.value.replace(/\([^()]*\)/g, ' ');
-    for (const clause of cleaned.split(';').slice(1)) {
-      const m = /\b(spf|dkim|dmarc|spam|virus)\s*=\s*([a-z0-9_-]+)/i.exec(clause);
-      if (!m) continue;
-      const method = m[1]!.toLowerCase(), mapped = mapAuthToken(m[2]);
-      if (method === 'spf' && !spf) spf = mapped;
-      else if (method === 'dkim' && !dkim) dkim = mapped;
-      else if (method === 'dmarc') {
-        // An explicit dmarc=none is GRAY (no published DMARC policy), distinct from FAIL.
-        if (!dmarc) dmarc = mapped;
-      } else if (method === 'spam' && !spamVerdict) spamVerdict = mapped;
-      else if (method === 'virus' && !virusVerdict) virusVerdict = mapped;
+  if (topAuth) {
+    // Strip RFC 5322 parenthesized comments before checking authserv-id and method=result clauses.
+    const cleaned = topAuth.value.replace(/\([^()]*\)/g, ' ');
+    const parts = cleaned.split(';');
+    const authservId = parts[0]?.trim().toLowerCase() ?? '';
+    if (/^(?:[a-z0-9-]+\.)?mx\.cloudflare\.net$/.test(authservId)) {
+      for (const clause of parts.slice(1)) {
+        const m = /\b(spf|dkim|dmarc|spam|virus)\s*=\s*([a-z0-9_-]+)/i.exec(clause);
+        if (!m) continue;
+        const method = m[1]!.toLowerCase(), mapped = mapAuthToken(m[2]);
+        if (method === 'spf' && !spf) spf = mapped;
+        else if (method === 'dkim' && !dkim) dkim = mapped;
+        else if (method === 'dmarc') {
+          // An explicit dmarc=none is GRAY (no published DMARC policy), distinct from FAIL.
+          if (!dmarc) dmarc = mapped;
+        } else if (method === 'spam' && !spamVerdict) spamVerdict = mapped;
+        else if (method === 'virus' && !virusVerdict) virusVerdict = mapped;
+      }
     }
   }
   const spamFlag = headers.find(h => h.key.toLowerCase() === 'x-spam-flag')?.value.trim().toLowerCase();
@@ -147,42 +152,24 @@ function isAutomatedMessage(email: Email | null, fromAddress: string): boolean {
 type WorkspaceMatch = { workspaceId: string; region: string; recipients: string[] };
 
 async function resolveTargetWorkspaces(runtime: Runtime, recipients: readonly string[]): Promise<WorkspaceMatch[]> {
+  if (runtime.config.multiTenant) return [];
   const normalized = [...new Set(recipients.map(r => r.trim().toLowerCase()).filter(r => r.includes('@')))];
   if (!normalized.length) return [];
   const hosts = [...new Set(normalized.map(r => r.split('@')[1]!).filter(Boolean))];
-  if (!runtime.config.multiTenant) {
-    const wid = runtime.config.workspaceId;
-    const { rows } = await runtime.db.execute<{ host: string; region: string }>(sql`
-      SELECT coalesce(receiving_host, name) AS host, region
-      FROM mailbox_domains
-      WHERE workspace_id = ${wid}
-        AND coalesce(receiving_host, name) = ANY(${sql.param(hosts)}::text[])
-        AND status IN ('active', 'waiting_for_mx', 'provisioning')
-      ORDER BY (status = 'active') DESC, created_at ASC`);
-    const matchedHosts = new Map<string, string>();
-    for (const row of rows) if (!matchedHosts.has(row.host)) matchedHosts.set(row.host, row.region);
-    const matchedRecipients = normalized.filter(r => matchedHosts.has(r.split('@')[1]!));
-    if (!matchedRecipients.length) return [];
-    const firstHost = matchedRecipients[0]!.split('@')[1]!;
-    return [{ workspaceId: wid, region: matchedHosts.get(firstHost) ?? runtime.config.regions[0] ?? 'us-east-1', recipients: matchedRecipients }];
-  }
-  const { rows } = await runtime.db.execute<{ workspace_id: string; host: string; region: string }>(sql`
-    SELECT workspace_id, coalesce(receiving_host, name) AS host, region
+  const wid = runtime.config.workspaceId;
+  const { rows } = await runtime.db.execute<{ host: string; region: string }>(sql`
+    SELECT coalesce(receiving_host, name) AS host, region
     FROM mailbox_domains
-    WHERE coalesce(receiving_host, name) = ANY(${sql.param(hosts)}::text[])
-      AND status = 'active'`);
-  const byWorkspace = new Map<string, { region: string; hosts: Set<string> }>();
-  for (const row of rows) {
-    const entry = byWorkspace.get(row.workspace_id) ?? { region: row.region, hosts: new Set<string>() };
-    entry.hosts.add(row.host);
-    byWorkspace.set(row.workspace_id, entry);
-  }
-  const out: WorkspaceMatch[] = [];
-  for (const [workspaceId, info] of byWorkspace) {
-    const wsRecipients = normalized.filter(r => info.hosts.has(r.split('@')[1]!));
-    if (wsRecipients.length) out.push({ workspaceId, region: info.region, recipients: wsRecipients });
-  }
-  return out;
+    WHERE workspace_id = ${wid}
+      AND coalesce(receiving_host, name) = ANY(${sql.param(hosts)}::text[])
+      AND status IN ('active', 'waiting_for_mx', 'provisioning')
+    ORDER BY (status = 'active') DESC, created_at ASC`);
+  const matchedHosts = new Map<string, string>();
+  for (const row of rows) if (!matchedHosts.has(row.host)) matchedHosts.set(row.host, row.region);
+  const matchedRecipients = normalized.filter(r => matchedHosts.has(r.split('@')[1]!));
+  if (!matchedRecipients.length) return [];
+  const firstHost = matchedRecipients[0]!.split('@')[1]!;
+  return [{ workspaceId: wid, region: matchedHosts.get(firstHost) ?? runtime.config.regions[0] ?? 'us-east-1', recipients: matchedRecipients }];
 }
 
 type RouteLoad = {
@@ -217,8 +204,8 @@ export async function ingestCloudflareEmail(runtime: Runtime, input: CloudflareI
     return { status: 'unmatched', workspaceId: null, messageId: null, recipients };
   }
 
-  // Scrub top-level Bcc / Resent-Bcc headers before storing raw MIME or parsing headers.
-  const scrubbed = stripBlindRecipients(input.raw);
+  // Scrub top-level Bcc / Resent-Bcc headers in place before storing raw MIME or parsing headers.
+  const scrubbed = stripBlindRecipients(input.raw, true);
   const large = scrubbed.byteLength > PARSE_LIMIT;
   const email = large ? null : await parseInboundMime(scrubbed);
   const rawHeaders = email?.headers ?? [];
@@ -238,10 +225,10 @@ export async function ingestCloudflareEmail(runtime: Runtime, input: CloudflareI
 
   for (const target of targets) {
     const wid = target.workspaceId;
-    const rawHash = hex(await crypto.subtle.digest('SHA-256', Buffer.concat([
-      Buffer.from(`${wid}\n${target.recipients.join(',')}\n`, 'utf8'),
-      Buffer.from(scrubbed.buffer, scrubbed.byteOffset, scrubbed.byteLength),
-    ])));
+    const rawHash = createHash('sha256')
+      .update(`${wid}\n${target.recipients.join(',')}\n`, 'utf8')
+      .update(scrubbed)
+      .digest('hex');
     const sesMessageId = `cf-${rawHash.slice(0, 40)}`;
     const messageRowId = `msg_${(await digest(`${wid}:${sesMessageId}`)).slice(0, 32)}`;
     const bucket = boundMailBucket(runtime) ?? 'local:';
@@ -455,61 +442,52 @@ export async function ingestCloudflareEmail(runtime: Runtime, input: CloudflareI
 }
 
 /**
- * Computes the hex HMAC-SHA256 signature for the Cloudflare Email Routing -> self-hosted Nightmail bridge.
- * Signing input: UTF-8 `${timestamp}\n${envelopeFrom}\n${envelopeToHeader}\n` concatenated with the raw RFC 5322 bytes.
+ * Computes the hex HMAC-SHA256 signature over bridge metadata and the body's SHA-256 hex digest.
+ * Signing input: UTF-8 `${timestamp}\n${envelopeFrom}\n${envelopeToHeader}\n${contentSha256}`.
  */
-export async function signCloudflareInboundPayload(
+export function signCloudflareInboundHeaders(
+  secret: string,
+  timestamp: string,
+  envelopeFrom: string,
+  envelopeToHeader: string,
+  contentSha256: string,
+): string {
+  const sig = createHmac('sha256', secret)
+    .update(`${timestamp}\n${envelopeFrom}\n${envelopeToHeader}\n${contentSha256}`, 'utf8')
+    .digest('hex');
+  return `sha256=${sig}`;
+}
+
+/**
+ * Computes the body SHA-256 digest and HMAC-SHA256 signature for the Cloudflare Email Routing bridge.
+ */
+export function signCloudflareInboundPayload(
   secret: string,
   timestamp: string,
   envelopeFrom: string,
   envelopeToHeader: string,
   raw: Uint8Array,
-): Promise<string> {
-  const key = await crypto.subtle.importKey('raw', utf8.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  const prefix = utf8.encode(`${timestamp}\n${envelopeFrom}\n${envelopeToHeader}\n`);
-  const payload = new Uint8Array(prefix.byteLength + raw.byteLength);
-  payload.set(prefix, 0);
-  payload.set(raw, prefix.byteLength);
-  const sig = await crypto.subtle.sign('HMAC', key, payload);
-  return `sha256=${hex(sig)}`;
+): { signature: string; contentSha256: string } {
+  const contentSha256 = createHash('sha256').update(raw).digest('hex');
+  return {
+    signature: signCloudflareInboundHeaders(secret, timestamp, envelopeFrom, envelopeToHeader, contentSha256),
+    contentSha256,
+  };
 }
 
 /**
- * Verifies the timestamp window and HMAC-SHA256 signature on `POST /v1/internal/cloudflare-inbound`.
+ * Verifies the timestamp replay window and HMAC-SHA256 signature over headers + body SHA-256
+ * before buffering any request body bytes on `POST /v1/internal/cloudflare-inbound`.
  */
-export async function verifyCloudflareInboundSignature(
+export function verifyCloudflareInboundHeaders(
   secret: string,
   timestampHeader: string | undefined,
   signatureHeader: string | undefined,
+  contentSha256Header: string | undefined,
   envelopeFrom: string,
-  envelopeToHeader: string,
-  raw: Uint8Array,
-  nowMs = Date.now(),
-): Promise<boolean> {
-  if (!timestampHeader || !signatureHeader) return false;
-  const trimmedTs = timestampHeader.trim();
-  const parsedSec = /^\d{9,13}$/.test(trimmedTs) ? Number(trimmedTs) : NaN;
-  const tsMs = Number.isFinite(parsedSec)
-    ? (trimmedTs.length <= 10 ? parsedSec * 1000 : parsedSec)
-    : Date.parse(trimmedTs);
-  if (!Number.isFinite(tsMs) || Math.abs(nowMs - tsMs) > CLOUDFLARE_INBOUND_SKEW_MS) return false;
-
-  const providedHex = signatureHeader.trim().replace(/^sha256=/i, '').toLowerCase();
-  if (!/^[0-9a-f]{64}$/.test(providedHex)) return false;
-
-  const expected = (await signCloudflareInboundPayload(secret, trimmedTs, envelopeFrom, envelopeToHeader, raw)).slice('sha256='.length);
-  return timingSafeEqual(Buffer.from(providedHex, 'hex'), Buffer.from(expected, 'hex'));
-}
-
-/**
- * Validates headers before buffering up to 40 MiB of raw MIME on `POST /v1/internal/cloudflare-inbound`.
- */
-export function precheckCloudflareInboundHeaders(
-  timestampHeader: string | undefined,
-  signatureHeader: string | undefined,
   toHeader: string | undefined,
   nowMs = Date.now(),
-): { timestamp: string; signature: string; recipients: string[] } {
+): { timestamp: string; contentSha256: string; recipients: string[] } {
   if (!timestampHeader || !signatureHeader) {
     throw new ApiError(401, 'CLOUDFLARE_INBOUND_SIGNATURE_REQUIRED', 'Supply X-Cloudflare-Inbound-Timestamp and X-Cloudflare-Inbound-Signature.');
   }
@@ -521,13 +499,27 @@ export function precheckCloudflareInboundHeaders(
   if (!Number.isFinite(tsMs) || Math.abs(nowMs - tsMs) > CLOUDFLARE_INBOUND_SKEW_MS) {
     throw new ApiError(401, 'CLOUDFLARE_INBOUND_TIMESTAMP_EXPIRED', 'The inbound request timestamp is invalid or outside the 5-minute replay window.');
   }
-  const cleanSig = signatureHeader.trim().replace(/^sha256=/i, '').toLowerCase();
-  if (!/^[0-9a-f]{64}$/.test(cleanSig)) {
-    throw new ApiError(401, 'CLOUDFLARE_INBOUND_SIGNATURE_INVALID', 'The inbound HMAC-SHA256 signature is malformed.');
+  const providedHex = signatureHeader.trim().replace(/^sha256=/i, '').toLowerCase();
+  const contentSha256 = (contentSha256Header ?? '').trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(providedHex) || !/^[0-9a-f]{64}$/.test(contentSha256)) {
+    throw new ApiError(401, 'CLOUDFLARE_INBOUND_SIGNATURE_INVALID', 'The inbound HMAC-SHA256 signature or content digest is malformed.');
+  }
+  const expected = signCloudflareInboundHeaders(secret, trimmedTs, envelopeFrom, toHeader ?? '', contentSha256).slice('sha256='.length);
+  if (!timingSafeEqual(Buffer.from(providedHex, 'hex'), Buffer.from(expected, 'hex'))) {
+    throw new ApiError(401, 'CLOUDFLARE_INBOUND_SIGNATURE_INVALID', 'The inbound HMAC-SHA256 signature is invalid.');
   }
   const recipients = (toHeader ?? '').split(',').map(s => s.trim().toLowerCase()).filter(s => s.includes('@'));
   if (!recipients.length || recipients.length > 100) {
     throw new ApiError(422, 'CLOUDFLARE_INBOUND_RECIPIENT_REQUIRED', 'Supply 1 to 100 envelope recipient addresses in X-Cloudflare-Inbound-To.', 'to');
   }
-  return { timestamp: trimmedTs, signature: signatureHeader.trim(), recipients };
+  return { timestamp: trimmedTs, contentSha256, recipients };
+}
+
+/**
+ * Verifies the buffered raw RFC 5322 bytes match the signed SHA-256 digest in constant time.
+ */
+export function verifyCloudflareInboundBody(raw: Uint8Array, expectedSha256: string): boolean {
+  if (!/^[0-9a-f]{64}$/.test(expectedSha256)) return false;
+  const actual = createHash('sha256').update(raw).digest();
+  return timingSafeEqual(actual, Buffer.from(expectedSha256, 'hex'));
 }

@@ -14,6 +14,7 @@ import { oldDashboardReference } from './docs/dashboard-reference.js';
 import { isMissingComparePage, isMissingDocsPage, isMissingLegalPage, isPublicPage, movedPage, SITE_INDEX, withSiteIndex } from './docs/site-index.js';
 import { admissionDenied, admissionPeer, digest, guardPublicRequest, snsIngress } from './core/http.js';
 import { ApiError, logError } from './core/errors.js';
+import { assertCloudflareConfigured, isCloudflareMail } from './core/ses.js';
 import { log, setLogContext } from './log.js';
 import { brotliCompress, constants, gzip } from 'node:zlib';
 import { promisify } from 'node:util';
@@ -71,6 +72,7 @@ setLogContext({ service: 'api', deploy: process.env.DEPLOY_SHA });
 try {
   const front = trustedFront(process.env);
   const { runtime, close: closeApi } = nodeRuntime(process.env);
+  if (isCloudflareMail(runtime)) assertCloudflareConfigured(runtime);
   const facets=nodeLogFacetLane(runtime,process.env.DATABASE_URL);
   runtime.startLogFacetFold=facets.nudge;
   runtime.startLogFacetAggregate=facets.aggregate;
