@@ -884,10 +884,12 @@ export function registerHealth(app: App) {
     const actor = c.get('actor');
     if (actor?.credential !== 'dashboard') throw new ApiError(403, 'OPERATOR_REQUIRED', 'Use a signed-in dashboard session.');
     const { id } = c.req.valid('param'), { resolved } = c.req.valid('json');
+    const resolver = actor.keyId.startsWith('user_') ? actor.keyId.slice('user_'.length) : actor.keyId;
     const utc = (column: SQL) => sql`to_char(${column} AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"')`;
     const { rows: [row] } = await c.env.db.execute<{ id: string; resolvedAt: string | null }>(sql`
       UPDATE support_conversations
-      SET ticket_resolved_at = CASE WHEN ${resolved} THEN coalesce(ticket_resolved_at, now()) ELSE NULL END
+      SET ticket_resolved_at = CASE WHEN ${resolved} THEN coalesce(ticket_resolved_at, now()) ELSE NULL END,
+          ticket_resolved_by = CASE WHEN ${resolved} THEN coalesce(ticket_resolved_by, ${resolver}::text) ELSE NULL END
       WHERE id = ${id} AND workspace_id = ${actor.workspaceId} AND channel = 'agent_feedback'
       RETURNING id, ${utc(sql`ticket_resolved_at`)} AS "resolvedAt"
     `);
