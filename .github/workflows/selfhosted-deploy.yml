@@ -1,0 +1,188 @@
+name: Self-hosted Cloudflare Deploy
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: selfhosted-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.repository != 'anomalyco/nightmail'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies
+        run: |
+          cd api && bun install --frozen-lockfile
+          cd ../app && bun install --frozen-lockfile
+
+      - name: Type-check API
+        run: cd api && bun run check
+
+      - name: Build dashboard
+        run: cd app && bun run build
+
+      - name: Check deploy credentials
+        if: ${{ secrets.CLOUDFLARE_API_TOKEN == '' }}
+        run: |
+          echo "::notice::CLOUDFLARE_API_TOKEN secret is not set yet; skipping migrations and Cloudflare Workers deploy."
+
+      - name: Run PostgreSQL migrations
+        if: ${{ secrets.CLOUDFLARE_API_TOKEN != '' && secrets.DATABASE_URL != '' }}
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_CA_CERT: ${{ secrets.DATABASE_CA_CERT }}
+        run: |
+          cd api
+          if [ -n "$DATABASE_CA_CERT" ]; then
+            printf '%s\n' "$DATABASE_CA_CERT" > /tmp/db-ca.crt
+            chmod 600 /tmp/db-ca.crt
+            export NODE_EXTRA_CA_CERTS=/tmp/db-ca.crt
+          fi
+          node --input-type=module -e '
+            import { execFileSync } from "node:child_process";
+            const u = new URL(process.env.DATABASE_URL);
+            if (!["localhost", "127.0.0.1", "[::1]", "postgres"].includes(u.hostname)) {
+              u.searchParams.set("sslmode", "verify-full");
+            }
+            process.env.DATABASE_URL = u.toString();
+            execFileSync(process.execPath, ["--import", "tsx", "src/migrate.ts"], { stdio: "inherit", env: process.env });
+          '
+
+      - name: Clean up temporary CA cert
+        if: always()
+        run: rm -f /tmp/db-ca.crt
+
+      - name: Generate self-hosted Wrangler config
+        if: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
+        env:
+          CF_ACCOUNT_ID: ${{ vars.CF_ACCOUNT_ID }}
+          CF_HYPERDRIVE_ID: ${{ vars.CF_HYPERDRIVE_ID }}
+          CF_WORKER_NAME: ${{ vars.CF_WORKER_NAME }}
+          CF_CUSTOM_DOMAIN: ${{ vars.CF_CUSTOM_DOMAIN }}
+          PUBLIC_URL: ${{ vars.PUBLIC_URL }}
+          CF_ACCESS_TEAM_DOMAIN: ${{ vars.CF_ACCESS_TEAM_DOMAIN }}
+          CF_ACCESS_AUD: ${{ vars.CF_ACCESS_AUD }}
+          CF_ACCESS_ALLOWED_EMAILS: ${{ vars.CF_ACCESS_ALLOWED_EMAILS }}
+          MAIL_PROVIDER: ${{ vars.MAIL_PROVIDER }}
+          ENABLE_LIVE_SES: ${{ vars.ENABLE_LIVE_SES }}
+          DEFAULT_SES_REGION: ${{ vars.DEFAULT_SES_REGION }}
+          NIGHTMAIL_ATTACHMENTS_BUCKET: ${{ vars.NIGHTMAIL_ATTACHMENTS_BUCKET }}
+          NIGHTMAIL_MAIL_BUCKET: ${{ vars.NIGHTMAIL_MAIL_BUCKET }}
+        run: |
+          cd api
+          node --input-type=module -e '
+            import { writeFileSync } from "node:fs";
+            const e = process.env;
+            for (const req of ["CF_ACCOUNT_ID", "CF_HYPERDRIVE_ID", "PUBLIC_URL", "CF_CUSTOM_DOMAIN"]) {
+              if (!e[req]) throw new Error(`Missing required repository variable: ${req}`);
+            }
+            const attachmentsBucket = e.NIGHTMAIL_ATTACHMENTS_BUCKET || "nightmail-attachments";
+            const mailBucket = e.NIGHTMAIL_MAIL_BUCKET || "nightmail-mail";
+            const vars = {
+              PUBLIC_URL: e.PUBLIC_URL,
+              MULTI_TENANT: "false",
+              MAIL_PROVIDER: e.MAIL_PROVIDER || "cloudflare",
+              ENABLE_LIVE_SES: e.ENABLE_LIVE_SES || "true",
+              DEFAULT_SES_REGION: e.DEFAULT_SES_REGION || "us-east-1",
+              NIGHTMAIL_MAIL_STORE: "r2",
+              NIGHTMAIL_MAIL_BUCKET: mailBucket,
+              JOB_CONCURRENCY: "4",
+              DISPATCH_SHARDS: "1",
+              WORK_QUEUE_NAME: "nightmail-work",
+              WEBHOOK_QUEUE_NAME: "nightmail-webhooks",
+              FEEDBACK_QUEUE_NAME: "nightmail-feedback-v2",
+              FEEDBACK_DLQ_NAME: "nightmail-feedback-v2-dlq",
+              LEGACY_FEEDBACK_DLQ_NAME: "nightmail-feedback-dlq",
+            };
+            if (e.CF_ACCESS_TEAM_DOMAIN) vars.CF_ACCESS_TEAM_DOMAIN = e.CF_ACCESS_TEAM_DOMAIN;
+            if (e.CF_ACCESS_AUD) vars.CF_ACCESS_AUD = e.CF_ACCESS_AUD;
+            if (e.CF_ACCESS_ALLOWED_EMAILS) vars.CF_ACCESS_ALLOWED_EMAILS = e.CF_ACCESS_ALLOWED_EMAILS;
+
+            const config = {
+              $schema: "./node_modules/wrangler/config-schema.json",
+              name: e.CF_WORKER_NAME || "nightmail",
+              define: { NIGHTMAIL_AWS_NAMES: "true" },
+              account_id: e.CF_ACCOUNT_ID,
+              workers_dev: false,
+              routes: [{ pattern: e.CF_CUSTOM_DOMAIN, custom_domain: true }],
+              main: "src/worker.ts",
+              compatibility_date: "2026-09-08",
+              compatibility_flags: ["nodejs_compat"],
+              alias: { "@aws-sdk/xml-builder": "@aws-sdk/xml-builder/dist-cjs/index.js" },
+              assets: {
+                directory: "../app/dist",
+                binding: "ASSETS",
+                not_found_handling: "none",
+                run_worker_first: ["/", "/v1", "/v1/*", "/api", "/api/*", "/mcp", "/mcp/*", "/.well-known", "/.well-known/*", "/unsubscribe", "/unsubscribe/*", "/i/*", "/health", "/health/*", "/internal/*", "/openapi.json", "/docs.md", "/docs/operations/*", "/docs/tags/*", "/llms.txt"],
+              },
+              vars,
+              send_email: [{ name: "EMAIL" }],
+              durable_objects: {
+                bindings: [
+                  { name: "DISPATCHER", class_name: "DispatcherShard" },
+                  { name: "CAMPAIGN_ROOMS", class_name: "CampaignRoom" },
+                ],
+              },
+              migrations: [{ tag: "v1", new_sqlite_classes: ["DispatcherShard", "CampaignRoom"] }],
+              hyperdrive: [{ binding: "HYPERDRIVE", id: e.CF_HYPERDRIVE_ID }],
+              browser: { binding: "BROWSER" },
+              r2_buckets: [
+                { binding: "ATTACHMENTS", bucket_name: attachmentsBucket },
+                { binding: "MAIL", bucket_name: mailBucket },
+              ],
+              queues: {
+                producers: [
+                  { binding: "WAKE_QUEUE", queue: "nightmail-work" },
+                  { binding: "WEBHOOK_QUEUE", queue: "nightmail-webhooks" },
+                  { binding: "FEEDBACK_QUEUE", queue: "nightmail-feedback-v2" },
+                  { binding: "FEEDBACK_DLQ", queue: "nightmail-feedback-v2-dlq" },
+                  { binding: "LEGACY_FEEDBACK_DLQ", queue: "nightmail-feedback-dlq" },
+                ],
+                consumers: [
+                  { queue: "nightmail-work", max_batch_size: 1, max_batch_timeout: 0, max_retries: 3, max_concurrency: 4 },
+                  { queue: "nightmail-webhooks", max_batch_size: 1, max_batch_timeout: 0, max_retries: 3, max_concurrency: 4 },
+                  { queue: "nightmail-feedback-v2", max_batch_size: 100, max_batch_timeout: 0, max_retries: 5, max_concurrency: 4, dead_letter_queue: "nightmail-feedback-v2-dlq" },
+                  { queue: "nightmail-feedback-v2-dlq", max_batch_size: 10, max_batch_timeout: 1, max_retries: 100, retry_delay: 300, max_concurrency: 1, dead_letter_queue: "nightmail-feedback-dlq" },
+                  { queue: "nightmail-feedback-dlq", max_batch_size: 10, max_batch_timeout: 1, max_retries: 100, retry_delay: 300, max_concurrency: 1, dead_letter_queue: "nightmail-feedback-v2-dlq" },
+                ],
+              },
+              triggers: { crons: ["* * * * *", "7 * * * *"] },
+              ratelimits: [
+                { name: "ADMISSION", namespace_id: "8793301", simple: { limit: 6000, period: 60 } },
+                { name: "SNS_CERT_MISSES", namespace_id: "8793302", simple: { limit: 60, period: 60 } },
+              ],
+              observability: {
+                enabled: true,
+                head_sampling_rate: 1,
+                redact_query_string: true,
+                logs: { enabled: true, invocation_logs: false },
+                traces: { enabled: false },
+              },
+            };
+            writeFileSync("wrangler.selfhosted.jsonc", JSON.stringify(config, null, 2) + "\n");
+          '
+
+      - name: Deploy Worker
+        if: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: cd api && bunx wrangler deploy --config wrangler.selfhosted.jsonc
