@@ -68819,7 +68819,7 @@ describe('Cloudflare Email Service', () => {
     });
     config.workspaceId = wid;
     const app = createApp();
-    const adminSecret = 'nm_' + randomBytes(32).toString('hex');
+    const adminSecret = 'nm_' + Buffer.from(randomBytes(32)).toString('hex');
     const adminKeyId = unique('cfkey');
     secrets.add(adminSecret);
 
