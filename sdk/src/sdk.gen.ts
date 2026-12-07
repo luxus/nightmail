@@ -5000,9 +5000,9 @@ export const getInbox = <ThrowOnError extends boolean = false>(options: Options<
 });
 
 /**
- * Rename an inbox or change its expiry
+ * Rename an inbox, change its expiry, or toggle sending
  *
- * Only supplied fields change. expiresAt may be between now and 30 days after creation; deleteAfter moves with it, keeping the grace period.
+ * Only supplied fields change. expiresAt may be between now and 30 days after creation; deleteAfter moves with it, keeping the grace period. send.enabled toggles sending and replies on persistent and expiring inboxes (sandbox inboxes cannot send).
  */
 export const updateInbox = <ThrowOnError extends boolean = false>(options: Options<UpdateInboxData, ThrowOnError>): RequestResult<UpdateInboxResponses, UpdateInboxErrors, ThrowOnError> => (options.client ?? client).patch<UpdateInboxResponses, UpdateInboxErrors, ThrowOnError>({
     security: [

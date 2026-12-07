@@ -14,6 +14,7 @@ import { factorFormats } from '../score'
 import { actionColumnDefs, ActionsTrigger, dailyLimitError, campaignColumnDefs, domainColumnDefs, factorColumnDefs, facts, memberColumnDefs, operatorTab, operatorTabPath, operatorView, useOperatorTabs, OperatorWorkspaceSkeleton, StaffOnly, QueueToolbar, queueColumnDefs, SetLimitTrigger, SignupFacts, SignupSubTabs, signupColumnDefs, timelineColumnDefs, waitlistColumnDefs, WaitlistToolbar, WorkspacesToolbar } from './skeletons'
 import { useDebounced } from '../../lib/pagination'
 import { AbuseView } from './abuse'
+import { SelfHostedFeedbackView } from './feedback'
 import { HealthView } from './health'
 import { At, InfiniteMore, reasonCheck, StepBadge, useShown, when } from './shared'
 import { columnDef } from '../../lib/columns'
@@ -35,8 +36,18 @@ export function OperatorPage() {
   const [params, setParams] = useSearchParams()
   const view = operatorView(params.toString()), tab = operatorTab(view)
   const navigate = useNavigate(), tabs = useOperatorTabs(), identity = useSession()?.identity
-  // A self-hosted installation has no operator area: this address is its Health page, for anyone signed in.
-  if (!role && identity && identity.multiTenant !== true) return <><PageHeader title="Health" /><div className="op-page"><HealthView /></div></>
+  // A self-hosted installation has no operator area: this address is its Health and Feedback views, for anyone signed in.
+  if (!role && identity && identity.multiTenant !== true) {
+    const selfTab = params.get('view') === 'feedback' ? 'feedback' : 'health'
+    return <>
+      <PageHeader title={selfTab === 'feedback' ? 'Feedback' : 'Health'} />
+      <div className="op-page">
+        <Tabs value={selfTab} label="Operator views" items={[{ value: 'health', label: 'Health' }, { value: 'feedback', label: 'Feedback' }]}
+          onValueChange={value => setParams(previous => { const next = new URLSearchParams(previous); if (value === 'health') next.delete('view'); else next.set('view', value); return next }, { replace: true })} />
+        {selfTab === 'feedback' ? <SelfHostedFeedbackView /> : <HealthView />}
+      </div>
+    </>
+  }
   if (!role) return <NotFound />
   const setView = (value: string) => setParams(previous => { const next = new URLSearchParams(previous); next.delete('band'); next.delete('show'); if (value === 'queue') next.delete('view'); else next.set('view', value); return next }, { replace: true })
   return <>

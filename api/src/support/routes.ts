@@ -59,8 +59,11 @@ export const operatorGate: MiddlewareHandler<AppEnv> = async (c, next) => {
   // A self-hosted installation has no operator area, with one exception: its Health page (src/operator/health/routes.ts), for anyone
   // signed in to its dashboard. The route itself refuses any other credential.
   if (!c.env.config.multiTenant) {
+    const allowedSelfHosted =
+      (c.req.method === 'GET' && (c.req.path === '/v1/operator/health' || c.req.path === '/v1/operator/feedback')) ||
+      (c.req.method === 'POST' && /^\/v1\/operator\/feedback\/conv_[a-z2-7]{26}\/resolve$/.test(c.req.path));
     const hasDashboardCred = hasSessionCookie(c.req.raw.headers) || Boolean(c.env.config.cloudflareAccess && hasCloudflareAccessToken(c.req.raw.headers));
-    if (c.req.method !== 'GET' || c.req.path !== '/v1/operator/health' || c.req.header('authorization') !== undefined || !hasDashboardCred) throw operatorRequired();
+    if (!allowedSelfHosted || c.req.header('authorization') !== undefined || !hasDashboardCred) throw operatorRequired();
     const { authenticate } = await import('../auth/keys.js');
     return authenticate(c, next);
   }

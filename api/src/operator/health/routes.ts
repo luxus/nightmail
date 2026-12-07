@@ -2,7 +2,7 @@ import { createRoute, z } from '@hono/zod-openapi';
 import { sql, type SQL } from 'drizzle-orm';
 import { ApiError, databaseCodeOf, errors, logError, transientDatabaseError } from '../../core/errors.js';
 import { log } from '../../log.js';
-import { response, security } from '../../core/http.js';
+import { json, response, security } from '../../core/http.js';
 import type { App, Ctx, DbExecutor, Runtime } from '../../core/types.js';
 import { ABUSE, CAMPAIGNS, DATABASE, DIRECT_MAIL, DLQ, JOBS, JOBS_LATE, QUEUE, QUEUES, REQUESTS, SQLSTATES, SUPPORT_AI, TICK, WAKE_QUEUES } from './thresholds.js';
 import { countDatabaseError, LATENCY_BUCKETS, WRITE_LIMITS } from './counters.js';
@@ -839,5 +839,59 @@ export function registerHealth(app: App) {
     if (!c.env.config.multiTenant) { if (actor?.credential !== 'dashboard') throw new ApiError(403, 'OPERATOR_REQUIRED', 'Use a signed-in dashboard session.'); }
     else if (actor?.credential !== 'uiNotesKey') await (await import('../routes.js')).operatorActor(c, 'operator:read');
     return c.json(await readHealth(c.env), 200);
+  });
+
+  const SelfHostedFeedbackItem = z.object({
+    id: z.string(),
+    ticketId: z.string().nullable(),
+    subject: z.string().nullable(),
+    message: z.string(),
+    note: z.string().nullable(),
+    filedBy: z.string().nullable(),
+    credential: z.string(),
+    credentialId: z.string(),
+    operation: z.string().nullable(),
+    requestId: z.string().nullable(),
+    createdAt: z.string(),
+    resolvedAt: z.string().nullable(),
+  });
+  app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'get', path: '/v1/operator/feedback', operationId: 'operatorListSelfHostedFeedback',
+    description: 'Self-hosted agent feedback tickets stored in PostgreSQL for this workspace.',
+    responses: { 200: response(z.object({ data: z.array(SelfHostedFeedbackItem) })), ...errors } }), async c => {
+    if (c.env.config.multiTenant) throw new ApiError(404, 'NOT_FOUND', 'Endpoint not found.');
+    const actor = c.get('actor');
+    if (actor?.credential !== 'dashboard') throw new ApiError(403, 'OPERATOR_REQUIRED', 'Use a signed-in dashboard session.');
+    const utc = (column: SQL) => sql`to_char(${column} AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"')`;
+    const { rows } = await c.env.db.execute<z.infer<typeof SelfHostedFeedbackItem>>(sql`
+      SELECT c.id, c.ticket_id AS "ticketId", c.subject, coalesce(m1.text, c.subject, '') AS message, m2.text AS note,
+        c.evidence->>'filedBy' AS "filedBy", f.credential, f.credential_id AS "credentialId",
+        f.operation, f.request_id AS "requestId", ${utc(sql`f.created_at`)} AS "createdAt",
+        ${utc(sql`c.ticket_resolved_at`)} AS "resolvedAt"
+      FROM support_feedback f
+      JOIN support_conversations c ON c.id = f.conversation_id
+      LEFT JOIN support_messages m1 ON m1.conversation_id = c.id AND m1.seq = 1
+      LEFT JOIN support_messages m2 ON m2.conversation_id = c.id AND m2.seq = 2
+      WHERE f.workspace_id = ${actor.workspaceId} AND c.channel = 'agent_feedback'
+      ORDER BY f.created_at DESC LIMIT 100
+    `);
+    return c.json({ data: rows }, 200);
+  });
+  app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'post', path: '/v1/operator/feedback/{id}/resolve', operationId: 'operatorResolveSelfHostedFeedback',
+    description: 'Marks a self-hosted agent feedback ticket as resolved or reopens it.',
+    request: { params: z.object({ id: z.string().regex(/^conv_[a-z2-7]{26}$/) }), body: json(z.object({ resolved: z.boolean() }).strict()) },
+    responses: { 200: response(z.object({ id: z.string(), resolvedAt: z.string().nullable() })), ...errors } }), async c => {
+    if (c.env.config.multiTenant) throw new ApiError(404, 'NOT_FOUND', 'Endpoint not found.');
+    const actor = c.get('actor');
+    if (actor?.credential !== 'dashboard') throw new ApiError(403, 'OPERATOR_REQUIRED', 'Use a signed-in dashboard session.');
+    const { id } = c.req.valid('param'), { resolved } = c.req.valid('json');
+    const utc = (column: SQL) => sql`to_char(${column} AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"')`;
+    const { rows: [row] } = await c.env.db.execute<{ id: string; resolvedAt: string | null }>(sql`
+      UPDATE support_conversations
+      SET ticket_resolved_at = CASE WHEN ${resolved} THEN coalesce(ticket_resolved_at, now()) ELSE NULL END
+      WHERE id = ${id} AND workspace_id = ${actor.workspaceId} AND channel = 'agent_feedback'
+      RETURNING id, ${utc(sql`ticket_resolved_at`)} AS "resolvedAt"
+    `);
+    if (!row) throw new ApiError(404, 'NOT_FOUND', 'Feedback ticket was not found.');
+    return c.json(row, 200);
   });
 }

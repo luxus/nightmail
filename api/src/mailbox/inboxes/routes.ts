@@ -294,16 +294,23 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
     return c.json(row.box, 200);
   });
   app.openapi(createRoute({
-    ...meta, method: 'patch', path: item, operationId: 'updateInbox', summary: 'Rename an inbox or change its expiry',
-    description: 'Only supplied fields change. expiresAt may be between now and 30 days after creation; deleteAfter moves with it, keeping the grace period.',
-    request: { params, body: json(z.object({ name: z.string().max(200).optional(), metadata: metadata.optional(), expiresAt: z.iso.datetime().optional() }).strict()) },
+    ...meta, method: 'patch', path: item, operationId: 'updateInbox', summary: 'Rename an inbox, change its expiry, or toggle sending',
+    description: 'Only supplied fields change. expiresAt may be between now and 30 days after creation; deleteAfter moves with it, keeping the grace period. send.enabled toggles sending and replies on persistent and expiring inboxes (sandbox inboxes cannot send).',
+    request: { params, body: json(z.object({ name: z.string().max(200).optional(), metadata: metadata.optional(), expiresAt: z.iso.datetime().optional(), send: z.object({ enabled: z.boolean() }).strict().optional() }).strict()) },
     responses: { 200: response(Inbox), ...errors },
   }), async c => {
     const v = access(c, 'modify'), { id } = c.req.valid('param'), q = c.req.valid('json');
+    if (q.send !== undefined && !v.admin) throw denied('ADMIN_REQUIRED', 'Changing inbox sending requires workspace management permission.', { permission: 'inboxes', level: 'write', scope: 'workspace' });
+    if (q.send?.enabled === true) {
+      const target = (await c.env.db.execute<{ type: string | null }>(sql`SELECT create_request->>'type' AS type FROM mailboxes b WHERE ${agentInbox(v)} AND b.id=${id}`)).rows[0];
+      if (!target) throw absent();
+      if (target.type === 'sandbox') throw new ApiError(422, 'SANDBOX_ONLY', 'Sandbox inboxes cannot send.', 'send.enabled');
+    }
+    const perDay = q.send === undefined ? null : q.send.enabled ? 20 : 0;
     const row = (await c.env.db.execute<{ box: Box }>(
-      sql`WITH before AS (SELECT b.id,b.delete_after FROM mailboxes b WHERE ${agentInbox(v)} AND b.id=${id}), changed AS (UPDATE mailboxes b SET display_name=coalesce(${q.name ?? null},display_name),metadata=coalesce(${q.metadata ? JSON.stringify(q.metadata) : null}::jsonb,metadata),delete_after=delete_after-expires_at+coalesce(${q.expiresAt ?? null}::timestamptz,expires_at),expires_at=coalesce(${q.expiresAt ?? null}::timestamptz,expires_at) WHERE ${agentInbox(v)} AND b.id=${id} AND (${q.expiresAt ?? null}::timestamptz IS NULL OR b.retention_mode='ephemeral') AND (${q.expiresAt ?? null}::timestamptz IS NULL OR ${q.expiresAt ?? null}::timestamptz BETWEEN now() AND b.created_at+interval '30 days') RETURNING b.*), keys AS (UPDATE mailbox_keys k SET expires_at=CASE WHEN k.expires_at=o.delete_after THEN b.delete_after ELSE least(k.expires_at,b.delete_after) END FROM changed b JOIN before o ON o.id=b.id
+      sql`WITH before AS (SELECT b.id,b.delete_after FROM mailboxes b WHERE ${agentInbox(v)} AND b.id=${id}), changed AS (UPDATE mailboxes b SET display_name=coalesce(${q.name ?? null},display_name),metadata=coalesce(${q.metadata ? JSON.stringify(q.metadata) : null}::jsonb,metadata),send_limits=CASE WHEN ${perDay}::int IS NULL THEN send_limits ELSE jsonb_set(coalesce(send_limits,'{}'::jsonb),'{perDay}',to_jsonb(${perDay}::int)) END,delete_after=delete_after-expires_at+coalesce(${q.expiresAt ?? null}::timestamptz,expires_at),expires_at=coalesce(${q.expiresAt ?? null}::timestamptz,expires_at) WHERE ${agentInbox(v)} AND b.id=${id} AND (${q.send?.enabled !== true} OR coalesce(b.create_request->>'type','')<>'sandbox') AND (${q.expiresAt ?? null}::timestamptz IS NULL OR b.retention_mode='ephemeral') AND (${q.expiresAt ?? null}::timestamptz IS NULL OR ${q.expiresAt ?? null}::timestamptz BETWEEN now() AND b.created_at+interval '30 days') RETURNING b.*), keys AS (UPDATE mailbox_keys k SET expires_at=CASE WHEN k.expires_at=o.delete_after THEN b.delete_after ELSE least(k.expires_at,b.delete_after) END FROM changed b JOIN before o ON o.id=b.id
           WHERE k.workspace_id=b.workspace_id AND k.inbox_id=b.id AND k.expires_at IS NOT NULL AND b.delete_after IS DISTINCT FROM o.delete_after),
-        audit AS (${auditInsert(auditContext(c), { action: 'inbox.update', workspaceId: v.workspaceId, target: { type: 'inbox', id: sql`changed.id` }, details: { fields: Object.keys(q) }, after: { name: q.name, expiresAt: q.expiresAt } }, { from: sql`changed` })})
+        audit AS (${auditInsert(auditContext(c), { action: 'inbox.update', workspaceId: v.workspaceId, target: { type: 'inbox', id: sql`changed.id` }, details: { fields: Object.keys(q) }, after: { name: q.name, expiresAt: q.expiresAt, send: q.send?.enabled } }, { from: sql`changed` })})
         SELECT inbox_view(b::mailboxes) box FROM changed b`,
     )).rows[0];
     if (!row) throw absent();
