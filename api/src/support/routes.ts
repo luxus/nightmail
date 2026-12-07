@@ -6,6 +6,7 @@ import { hasSessionCookie, id, json, response, timed } from '../core/http.js';
 import { webhookUrlHint } from '../core/access.js';
 import { withoutVerdict, type App, type AppEnv, type Ctx, type DbExecutor, type SupportScope } from '../core/types.js';
 import { verifiedUserEmail } from '../auth/account-policy.js';
+import { hasCloudflareAccessToken } from '../auth/cloudflare-access.js';
 import { AuditEntry, AuditFilters, auditContext, auditInsert, customerTrail, operatorRequired, requireOperator } from '../auth/audit.js';
 import { supportRead, withRedactedReply } from '../standing/deliverability.js';
 import { GOOD_STANDING, limitRequest, type Step } from '../standing-model.js';
@@ -58,7 +59,8 @@ export const operatorGate: MiddlewareHandler<AppEnv> = async (c, next) => {
   // A self-hosted installation has no operator area, with one exception: its Health page (src/operator/health/routes.ts), for anyone
   // signed in to its dashboard. The route itself refuses any other credential.
   if (!c.env.config.multiTenant) {
-    if (c.req.method !== 'GET' || c.req.path !== '/v1/operator/health' || c.req.header('authorization') !== undefined || !hasSessionCookie(c.req.raw.headers)) throw operatorRequired();
+    const hasDashboardCred = hasSessionCookie(c.req.raw.headers) || Boolean(c.env.config.cloudflareAccess && hasCloudflareAccessToken(c.req.raw.headers));
+    if (c.req.method !== 'GET' || c.req.path !== '/v1/operator/health' || c.req.header('authorization') !== undefined || !hasDashboardCred) throw operatorRequired();
     const { authenticate } = await import('../auth/keys.js');
     return authenticate(c, next);
   }
