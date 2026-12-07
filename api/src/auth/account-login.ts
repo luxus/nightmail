@@ -8,6 +8,7 @@ import type { AccountRequestMetrics, Actor, Ctx, DbExecutor, Runtime } from '../
 import { setCookie } from 'hono/cookie';
 import { onboardNewUser, pendingInvitation } from './workspaces.js';
 import { acceptedMethods, githubVerifiedAddress, isStaffSignIn, provenMailbox, PROVIDER_IDENTITY_CLAIM, providerIdentity, type ProviderIdentity } from './account-policy.js';
+import { cloudflareAccessActor, cloudflareAccessUser, resolveCloudflareAccessIdentity } from './cloudflare-access.js';
 import { AUTH_STATE_SECONDS, SIGN_IN_SECONDS } from './state.js';
 import { clientIpHeader, productName, requestHeader } from '../brand.js';
 import { METHOD_ACR } from '../config.js';
@@ -449,10 +450,11 @@ async function currentSession(runtime: Runtime, headers: Headers, db: DbExecutor
 
 export async function accountSessionUser(runtime: Runtime, headers: Headers, requireCurrentEmail = false) {
   const jar = await sessionJar(runtime, headers);
-  if (!jar.slots.length) return null;
+  if (!jar.slots.length) return runtime.config.cloudflareAccess ? cloudflareAccessUser(runtime, headers) : null;
   const {rows:[user]} = await runtime.db.execute<{id:string;email:string}>(sql`SELECT u.id,u.email FROM (${activeSession(runtime, jar)}) s
     JOIN nightmail_users u ON u.id=s.user_id ${requireCurrentEmail ? sql`WHERE u.email_verified AND lower(u.email)=lower(s.verified_email)` : sql``}`);
-  return user ?? null;
+  if (user) return user;
+  return runtime.config.cloudflareAccess ? cloudflareAccessUser(runtime, headers) : null;
 }
 
 /** The address the current dashboard session's sign-in proved a mailbox (account-policy.ts provenMailbox), or null. */
@@ -481,7 +483,7 @@ export async function accountSessionActorOnFacetRetry(runtime: Runtime, headers:
 
 async function resolveAccountSessionActor(runtime: Runtime, headers: Headers, db: DbExecutor, rememberSelection: boolean): Promise<Actor|null> {
   const jar = await sessionJar(runtime, headers);
-  if (!jar.slots.length) return null;
+  if (!jar.slots.length) return runtime.config.cloudflareAccess ? cloudflareAccessActor(runtime, headers, db, rememberSelection) : null;
   const selected = requestHeader(headers, 'workspace');
   const {rows:[m]} = await db.execute<{id:string;email:string;name:string;workspace:string;role:string;staff:boolean}>(sql`
     WITH active AS MATERIALIZED (${activeSession(runtime, jar)}),
@@ -495,7 +497,10 @@ async function resolveAccountSessionActor(runtime: Runtime, headers: Headers, db
   if (!m) {
     const session = await currentSession(runtime, headers, db);
     // The tab's account was signed out, expired or revoked: refuse, never fall back to another account's session.
-    if (!session) { if (jar.selected !== null) throw signedOut(); return null; }
+    if (!session) {
+      if (jar.selected !== null) throw signedOut();
+      return runtime.config.cloudflareAccess ? cloudflareAccessActor(runtime, headers, db, rememberSelection) : null;
+    }
     if (selected && runtime.config.multiTenant) throw new ApiError(403,'WORKSPACE_ACCESS_DENIED','This workspace is not available to your session.');
     return null;
   }
@@ -518,6 +523,16 @@ async function accountList(runtime: Runtime, c: Ctx, jar: Jar, connection?: stri
   // A session that expired or was revoked removes only its own account: clear just that cookie.
   for (const slot of dead) clearCookie(c, slotName(slot));
   const unique = accounts.filter((account, i) => accounts.findIndex(other => other.id === account.id) === i);
+  if (!unique.length && runtime.config.cloudflareAccess) {
+    const cf = await resolveCloudflareAccessIdentity(runtime, c.req.raw.headers);
+    if (cf) {
+      const { rows } = await runtime.db.execute<{ id: string; name: string; slug: string }>(sql`SELECT id, name, slug FROM workspaces WHERE id = ${cf.workspace}`);
+      return {
+        accounts: [{ id: cf.id, name: cf.name, email: cf.email, workspaces: rows.map(w => ({ ...w, role: cf.role })) }],
+        active: cf.id, limit: MAX_ACCOUNTS, ...connection === undefined ? {} : { connection: { id: connection, account: null } },
+      };
+    }
+  }
   const ids = sql.param(unique.map(account => account.id));
   const { rows: memberships } = unique.length ? await runtime.db.execute<{ user_id: string; id: string; name: string; slug: string; role: 'owner' | 'admin' | 'member' }>(sql`
     SELECT m.user_id,w.id,w.name,w.slug,m.role FROM workspace_members m JOIN workspaces w ON w.id=m.workspace_id
@@ -589,6 +604,16 @@ export async function accountBrowserRoute(c: Ctx) {
     // from config alone (nothing of the request, so it can't be steered elsewhere). No flow starts on the earlier
     // origin. Remove after rename cleanup.
     if (servedOrigin(runtime, c.req.url) !== origin) return c.json({url:`${origin}/`});
+    if (runtime.config.cloudflareAccess) {
+      const cf = await resolveCloudflareAccessIdentity(runtime, c.req.raw.headers);
+      if (cf) {
+        const target = new URL(input.data.callbackURL);
+        if (target.origin !== origin) throw loginFailed();
+        target.searchParams.set('account', cf.id);
+        return c.json({ url: target.href });
+      }
+      if (!runtime.config.accountClient) throw new ApiError(403, 'SIGN_IN_DENIED', 'Cloudflare Access session is missing or not permitted.');
+    }
     // A sixth account is refused before the account service is asked, on every sign-in; the callback checks again.
     if ((await connectedAccounts(runtime, await jar())).accounts.length >= MAX_ACCOUNTS) throw new ApiError(409,'ACCOUNT_LIMIT',`A browser can connect at most ${MAX_ACCOUNTS} accounts. Sign out of one to add another.`);
     const metrics: AccountRequestMetrics = {};
