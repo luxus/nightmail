@@ -46,13 +46,13 @@ export function OverviewPage() {
   const query = useApiDef(queries.overview(regionId, range, stream), { interval: 60_000, keepPrevious: previous => previous[1] === regionId })
   // Read separately from /metrics so a slow or over-budget metrics query never hides Recent campaigns.
   const recent = useApiDef(queries.recentCampaigns(regionId), { keepPrevious: true })
-  const { multiTenant, canAdminister } = useWorkspaceAccess()
+  const { multiTenant, cloudflareMail, canAdminister } = useWorkspaceAccess()
   const regions = useRegionCatalog({ enabled: !multiTenant })
   const current = regions.data?.data.find(region => region.region === regionId)
-  const discovery = useRegionDiscovery(multiTenant ? undefined : current)
+  const discovery = useRegionDiscovery(multiTenant || cloudflareMail ? undefined : current)
   // Self-hosted, the region's status rides along: too wide for the main column, so the header keeps the page's width.
   const controls = <div className="cluster ov-controls" data-wide={!multiTenant || undefined}>
-    {!multiTenant && <><ReputationSummary report={discovery.data} regionId={regionId} />{!canAdminister && <span className="muted">{regionId}</span>}<RegionStatus current={current} /></>}
+    {!multiTenant && <>{!cloudflareMail && <ReputationSummary report={discovery.data} regionId={regionId} />}{!canAdminister && !cloudflareMail && <span className="muted">{regionId}</span>}<RegionStatus current={current} /></>}
     <Tabs value={range} onValueChange={value => setRange(value as TimeRange)} items={[{ value: '24h', label: '24h' }, { value: '7d', label: '7d' }, { value: '30d', label: '30d' }]} label="Time range" />
     <Select aria-label="Email stream" value={stream} onValueChange={value => setSearchParams(previous => { const next = new URLSearchParams(previous); if (value === 'all') next.delete('stream'); else next.set('stream', value); return next })} options={[{ value: 'all', label: 'All emails' }, { value: 'transactional', label: 'Transactional' }, { value: 'marketing', label: 'Marketing' }]} />
   </div>

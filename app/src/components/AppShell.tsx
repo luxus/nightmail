@@ -108,10 +108,10 @@ export function AppShell() {
   const current = regions.data?.data.find(region => region.region === regionId && region.enabled)
   // Hosted workspaces reach the shell only once onboarding is done (see App). Their regions are
   // managed by the sending connection, so SES discovery and its sidebar status don't apply.
-  const discovery = useRegionDiscovery(access.multiTenant ? undefined : current)
+  const discovery = useRegionDiscovery(access.multiTenant || access.cloudflareMail ? undefined : current)
   const quota = discovery.data?.account?.quota
   const provisioning = current?.provisionStatus === 'pending' || current?.provisionStatus === 'running'
-  const needsProvisioning = Boolean(current && !provisioning && (current.discoveryStatus === 'needs_provisioning' || (discovery.data && !discovery.data.provisioned)))
+  const needsProvisioning = Boolean(!access.cloudflareMail && current && !provisioning && (current.discoveryStatus === 'needs_provisioning' || (discovery.data && !discovery.data.provisioned)))
   const navigate = useNavigate()
   // The first-grade email's button (api/src/auth/customer-notices.ts) opens the sender score explainer: /overview#sender-score, once.
   useEffect(() => {
@@ -282,15 +282,17 @@ export function AppShell() {
   const connectHost = (connecting || connectMounted) && <Suspense fallback={null}><ConnectAgentHost /></Suspense>
   const context = <>
     {access.multiTenant && <AccountSwitcher />}
-    {access.canAdminister && !access.multiTenant && <Select id="sidebar-view-region" aria-label="Viewing region" value={current?.region ?? ''} onValueChange={changeRegion} options={enabled.map(region => ({ value: region.region, label: region.region }))} disabled={regions.isPending || !enabled.length} placeholder={regions.isPending ? 'Loading regions…' : 'No enabled regions'} />}
-    {access.canAdminister && !access.multiTenant && regions.isError && <Button variant="ghost" onClick={() => regions.refetch()}>Retry regions</Button>}
+    {access.canAdminister && !access.multiTenant && !access.cloudflareMail && <Select id="sidebar-view-region" aria-label="Viewing region" value={current?.region ?? ''} onValueChange={changeRegion} options={enabled.map(region => ({ value: region.region, label: region.region }))} disabled={regions.isPending || !enabled.length} placeholder={regions.isPending ? 'Loading regions…' : 'No enabled regions'} />}
+    {access.canAdminister && !access.multiTenant && !access.cloudflareMail && regions.isError && <Button variant="ghost" onClick={() => regions.refetch()}>Retry regions</Button>}
   </>
   // The links and privacy mode first, so the last item (the sender score card, or SES's quota) ends on the main panel's bottom edge.
   const footer = <>
     <LegalFooterLinks />
     <PrivacyToggle />
     {access.canAdminister && !access.multiTenant && needsProvisioning && <Link className="sidebar-setup" to={`/settings?region=${encodeURIComponent(regionId)}`}><span>Region needs provisioning</span><span className="sidebar-setup-action">Set up {regionId} →</span></Link>}
-    <div className="sidebar-quota">{!access.canAdminister || access.multiTenant ? null : quota?.sentLast24Hours != null && quota.max24HourSend != null ? <>
+    <div className="sidebar-quota">{!access.canAdminister || access.multiTenant ? null : access.cloudflareMail ? <>
+      <span>Cloudflare Email</span><Link to="/domains">Domains</Link>
+    </> : quota?.sentLast24Hours != null && quota.max24HourSend != null ? <>
       <div className="quota-label"><span>SES · 24h</span><span>{percent(quota.sentLast24Hours / Math.max(1, quota.max24HourSend), 0)}</span></div>
       {quota.max24HourSend > 0 && <Meter className="quota-meter" max={quota.max24HourSend} value={quota.sentLast24Hours} label="SES daily quota used" />}
       <span>{number(quota.sentLast24Hours)} / {number(quota.max24HourSend)} sent</span>
