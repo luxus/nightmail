@@ -41,12 +41,25 @@ jobs:
         run: cd app && bun run build
 
       - name: Check deploy credentials
-        if: ${{ secrets.CLOUDFLARE_API_TOKEN == '' }}
+        id: creds
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          DB_URL: ${{ secrets.DATABASE_URL }}
         run: |
-          echo "::notice::CLOUDFLARE_API_TOKEN secret is not set yet; skipping migrations and Cloudflare Workers deploy."
+          if [ -n "$CF_TOKEN" ]; then
+            echo "has_cf_token=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_cf_token=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::CLOUDFLARE_API_TOKEN secret is not set yet; skipping migrations and Cloudflare Workers deploy."
+          fi
+          if [ -n "$DB_URL" ]; then
+            echo "has_db=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_db=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Run PostgreSQL migrations
-        if: ${{ secrets.CLOUDFLARE_API_TOKEN != '' && secrets.DATABASE_URL != '' }}
+        if: steps.creds.outputs.has_cf_token == 'true' && steps.creds.outputs.has_db == 'true'
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           DATABASE_CA_CERT: ${{ secrets.DATABASE_CA_CERT }}
@@ -72,7 +85,7 @@ jobs:
         run: rm -f /tmp/db-ca.crt
 
       - name: Generate self-hosted Wrangler config
-        if: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
+        if: steps.creds.outputs.has_cf_token == 'true'
         env:
           CF_ACCOUNT_ID: ${{ vars.CF_ACCOUNT_ID }}
           CF_HYPERDRIVE_ID: ${{ vars.CF_HYPERDRIVE_ID }}
@@ -182,7 +195,7 @@ jobs:
           '
 
       - name: Deploy Worker
-        if: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
+        if: steps.creds.outputs.has_cf_token == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: cd api && bunx wrangler deploy --config wrangler.selfhosted.jsonc
