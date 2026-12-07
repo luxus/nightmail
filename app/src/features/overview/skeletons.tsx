@@ -15,9 +15,10 @@ import './overview.css'
 // Hosted mail manages its region, so it shows no status; a bring-your-own connection shows its own state,
 // and self-hosted SES shows the region's discovery status.
 export function RegionStatus({ current }: { current?: RegionCatalogEntry }) {
-  const { multiTenant } = useWorkspaceAccess()
+  const { multiTenant, cloudflareMail } = useWorkspaceAccess()
   const connection = useSession()?.identity?.connection
   if (multiTenant) return connection?.kind === 'byo' ? <StatusBadge status={label(connection.state)} tone={connection.state === 'ready' ? 'success' : connection.state === 'failed' ? 'danger' : 'warning'} /> : null
+  if (cloudflareMail) return <StatusBadge status="Cloudflare Email" tone="success" />
   return current ? <StatusBadge status={label(current.discoveryStatus)} tone={current.discoveryStatus === 'ready' ? 'success' : current.discoveryStatus === 'blocked' ? 'danger' : 'warning'} /> : <Skeleton width={84} height={20} />
 }
 
@@ -60,12 +61,12 @@ export function AsideSkeleton() {
 // column the list comes last, after the detail column has loaded, so it has no place here.
 export function OverviewRouteSkeleton() {
   const { regionId } = useRegion()
-  const { multiTenant, canAdminister } = useWorkspaceAccess()
+  const { multiTenant, cloudflareMail, canAdminister } = useWorkspaceAccess()
   const strip = useStripRemembered()
   const count = useLatestRowCount(strip ? stripSpace() : 0)
   const stacked = useMediaQuery('(max-width: 960px)'), compact = useCompactShell()
   return <div className="ov-page">
-    <PageHeader className="ov-strip" title="Overview" actions={<><div className="cluster ov-controls" data-wide={!multiTenant || undefined}>{!multiTenant && <>{!canAdminister && <span className="muted">{regionId}</span>}<RegionStatus /></>}<Tabs value="24h" onValueChange={() => {}} disabled items={[{ value: '24h', label: '24h' }, { value: '7d', label: '7d' }, { value: '30d', label: '30d' }]} label="Time range" /><Select aria-label="Email stream" value="all" onValueChange={() => {}} disabled options={[{ value: 'all', label: 'All emails' }]} /></div><PanelToggle /></>} />
+    <PageHeader className="ov-strip" title="Overview" actions={<><div className="cluster ov-controls" data-wide={!multiTenant || undefined}>{!multiTenant && <>{!canAdminister && !cloudflareMail && <span className="muted">{regionId}</span>}<RegionStatus /></>}<Tabs value="24h" onValueChange={() => {}} disabled items={[{ value: '24h', label: '24h' }, { value: '7d', label: '7d' }, { value: '30d', label: '30d' }]} label="Time range" /><Select aria-label="Email stream" value="all" onValueChange={() => {}} disabled options={[{ value: 'all', label: 'All emails' }]} /></div><PanelToggle /></>} />
     <LoadingRegion label="Loading overview">
       {strip && <div className="ov-lead"><FirstRunSkeleton /></div>}
       <div className="ov-kpis" aria-hidden="true"><FactTilesSkeleton />{compact && <ScoreTileSkeleton />}</div>

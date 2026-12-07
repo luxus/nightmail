@@ -75,7 +75,9 @@ export function useWorkspaceAccess() {
   const identity = useContext(SessionContext)?.identity
   const multiTenant = identity?.multiTenant === true
   const role = multiTenant ? identity?.role ?? null : null
-  return { multiTenant, role, canAdminister: !multiTenant || role === 'owner' || role === 'admin' }
+  const mailProvider = identity?.mailProvider ?? 'ses'
+  const cloudflareMail = !multiTenant && mailProvider === 'cloudflare'
+  return { multiTenant, role, mailProvider, cloudflareMail, canAdminister: !multiTenant || role === 'owner' || role === 'admin' }
 }
 // What the current workspace still needs before the dashboard opens; null when it can open.
 export function useOnboardingStage() {
