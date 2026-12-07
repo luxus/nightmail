@@ -227,6 +227,8 @@ export interface Config {
   screenLimits: { messageBytes: number; campaignBytes: number };
   aws?: { accessKeyId: string; secretAccessKey: string; sessionToken?: string };
   configurationSets: { transactional: string; marketing: string };
+  /** Self-hosted Cloudflare Access dashboard auth (CF_ACCESS_TEAM_DOMAIN + CF_ACCESS_AUD). */
+  cloudflareAccess?: { issuer: string; aud: string };
 }
 export interface RenderedImage { data: Uint8Array; mimeType: 'image/png'; }
 export interface PublicImage { data: Uint8Array; contentType: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp'; }
