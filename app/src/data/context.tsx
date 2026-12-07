@@ -443,15 +443,17 @@ export function ApiProvider({ children }: { children: ReactNode }) {
     if (id) announce({ type: 'signed-out', accounts: [id] })
     if (id && id !== selectedAccount()) { void cache.invalidateQueries({ queryKey: accountsKey }); return }
     endActiveSession()
+    if (result.redirect?.startsWith('/')) { window.location.assign(result.redirect); return }
     if (result.active) { await enter(result.active, { path: '/overview' }); toast('Signed out of that account', 'success'); return }
     await resetSignedOutScope()
   }
   async function signOutAll() {
-    await accountApi.signOut({ all: true })
+    const result = await accountApi.signOut({ all: true })
     clearInterruptedWrites()
     forgetInboxDrafts()
     announce({ type: 'signed-out', accounts: 'all' })
     endActiveSession()
+    if (result.redirect?.startsWith('/')) { window.location.assign(result.redirect); return }
     await resetSignedOutScope()
   }
   // Add account: the account service's chooser in a popup. The popup starts the sign-in itself and is opened with

@@ -259,7 +259,6 @@ const values = z.object({
   JEVF_MAX_CONCURRENCY: z.preprocess(v => v === '' ? undefined : v, z.coerce.number().int().min(1).max(64).default(8)),
   CF_ACCESS_TEAM_DOMAIN: optional(z.string().trim().toLowerCase().regex(/^(?:https:\/\/)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.cloudflareaccess\.com\/?$/)),
   CF_ACCESS_AUD: optional(z.string().trim().regex(/^[A-Za-z0-9_-]{20,256}$/)),
-  CF_ACCESS_ALLOWED_EMAILS: z.string().default(''),
 });
 // Each NIGHTMAIL_<x> setting is also read under its earlier names (brand.ts settingNames: BANE_<x>, then MX_<x>), and
 // PREVIOUS_NIGHTMAIL_ROOT_SECRET as PREVIOUS_BANE_ROOT_SECRET. The NIGHTMAIL_ name wins. Remove after rename cleanup.
@@ -337,7 +336,7 @@ const featureSettings = {
   dashboardAnalytics: ['DASHBOARD_ANALYTICS'], supportAgentAccess: ['SUPPORT_AGENT_ACCESS'], domainSetupReminder: ['DOMAIN_SETUP_REMINDER'], noDomainReminder: ['NO_DOMAIN_REMINDER'], flows: ['NIGHTMAIL_FLOWS'], senders: ['NIGHTMAIL_SENDERS'], claimFence: ['NIGHTMAIL_CLAIM_FENCE'],
   placementShadow: ['NIGHTMAIL_PLACEMENT_SHADOW'], devClaims: ['NIGHTMAIL_DEV_CLAIM_SUFFIX'], abuseMonitoring: ['NIGHTMAIL_ABUSE_MONITORING'],
   uiNotes: ['UI_NOTES_SUBJECTS'], notices: ['NIGHTMAIL_NOTIFY_FROM'], diskCapacity: ['DATABASE_DISK_GB'], placementDns: ['NIGHTMAIL_PLACEMENT_DBL_ZONE'],
-  cloudflareAccess: ['CF_ACCESS_TEAM_DOMAIN', 'CF_ACCESS_AUD', 'CF_ACCESS_ALLOWED_EMAILS'],
+  cloudflareAccess: ['CF_ACCESS_TEAM_DOMAIN', 'CF_ACCESS_AUD'],
 } satisfies Record<string, (keyof typeof values.shape)[]>;
 type Feature = keyof typeof featureSettings;
 const reported = new Set<Feature>(), ignored = new Set<Feature>();
@@ -505,7 +504,7 @@ export function loadConfig(input: Record<string, unknown>, devWorker = isDevWork
     ? { zoneId: v.NIGHTMAIL_LINK_SAAS_ZONE_ID, token: v.NIGHTMAIL_LINK_SAAS_TOKEN, target: linkTarget,
       ...v.MULTI_TENANT === 'true' ? { workspaces: list(v.NIGHTMAIL_LINK_HOST_WORKSPACES ?? '') } : {} } : undefined;
   if (v.MULTI_TENANT === 'true') {
-    if (v.CF_ACCESS_TEAM_DOMAIN || v.CF_ACCESS_AUD || v.CF_ACCESS_ALLOWED_EMAILS.trim()) disabled('cloudflareAccess');
+    if (v.CF_ACCESS_TEAM_DOMAIN || v.CF_ACCESS_AUD) disabled('cloudflareAccess');
   } else if (Boolean(v.CF_ACCESS_TEAM_DOMAIN) !== Boolean(v.CF_ACCESS_AUD)) {
     disabled('cloudflareAccess');
   }
@@ -513,7 +512,6 @@ export function loadConfig(input: Record<string, unknown>, devWorker = isDevWork
     ? {
         issuer: `${v.CF_ACCESS_TEAM_DOMAIN.startsWith('https://') ? '' : 'https://'}${v.CF_ACCESS_TEAM_DOMAIN.replace(/\/+$/, '')}`,
         aud: v.CF_ACCESS_AUD,
-        allowedEmails: list(v.CF_ACCESS_ALLOWED_EMAILS).map(email => email.toLowerCase()),
       }
     : undefined;
   return {

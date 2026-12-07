@@ -1378,6 +1378,78 @@ test('rules: microbenchmarks (CPU per message, warm IR)',{skip:!BENCH},async t=>
   const {compileRitual,runRitual}=await import('./src/rituals/engine.js');const email={subject:'Refund for my order',from:{address:'sender@example.invalid'},text:'Refund requested. '.repeat(40)},ctx={recipient:'team@example.invalid'};
   for(const [name,s] of Object.entries({predicate:'if(email.subject.includes("Refund")) label("refund")',webhook:'endpoints.team({from:email.from.address,subject:email.subject,snippet:text.snippet(email.text,200)})',regex:'if(/refund/i.test(email.text)) label("urgent")'})){const ir=compileRitual(`export default function route(email,ctx){${s}}`);const run=()=>runRitual(ir,email,ctx,{});for(let i=0;i<2000;i++)run();const start=process.cpuUsage();for(let i=0;i<30000;i++)run();const cpu=process.cpuUsage(start);const result=run();assert.ok(!result.error&&result.steps<5000);t.diagnostic(`${name}: ${((cpu.user+cpu.system)/30000).toFixed(2)} CPU µs/message, ${result.steps} steps`)}
 });
+test('Cloudflare Access self-hosted auth: config, token extraction, and JWT verification', async t => {
+  const [{ loadConfig }, { clearCloudflareAccessJwksCache, extractCloudflareAccessToken, hasCloudflareAccessToken, verifyCloudflareAccessJwt }] = await Promise.all([
+    import('./src/config.js'),
+    import('./src/auth/cloudflare-access.js'),
+  ]);
+  const dummySecret = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+  const baseEnv = {
+    PUBLIC_URL: 'https://mail.example.invalid',
+    BANE_ROOT_SECRET: dummySecret,
+    DEFAULT_SES_REGION: 'us-east-1',
+    ENABLE_LIVE_SES: 'false',
+  };
+
+  // loadConfig: normalizes team domain and disables for multi-tenant or incomplete pairs.
+  const enabledCfg = loadConfig({ ...baseEnv, MULTI_TENANT: 'false', CF_ACCESS_TEAM_DOMAIN: 'https://Example-Team.cloudflareaccess.com/', CF_ACCESS_AUD: 'aud_0123456789abcdefghij' });
+  assert.deepEqual(enabledCfg.cloudflareAccess, { issuer: 'https://example-team.cloudflareaccess.com', aud: 'aud_0123456789abcdefghij' });
+  assert.equal(loadConfig({ ...baseEnv, MULTI_TENANT: 'true', ACCOUNT_ISSUER: 'https://account.anoma.ly', ACCOUNT_CLIENT_ID: 'c', ACCOUNT_CLIENT_PRIVATE_KEY: 'unused-in-test', ACCOUNT_REQUIRED_ACR: 'urn:anomaly:acr:google', CF_ACCESS_TEAM_DOMAIN: 'example-team.cloudflareaccess.com', CF_ACCESS_AUD: 'aud_0123456789abcdefghij' }).cloudflareAccess, undefined);
+  assert.equal(loadConfig({ ...baseEnv, MULTI_TENANT: 'false', CF_ACCESS_TEAM_DOMAIN: 'example-team.cloudflareaccess.com' }).cloudflareAccess, undefined);
+  assert.equal(loadConfig({ ...baseEnv, MULTI_TENANT: 'false', CF_ACCESS_AUD: 'aud_0123456789abcdefghij' }).cloudflareAccess, undefined);
+
+  // Token extraction: header takes precedence; single cookie works; duplicate cookies ignored.
+  assert.equal(extractCloudflareAccessToken(new Headers({ 'cf-access-jwt-assertion': 'hdr.jwt.tok', cookie: 'CF_Authorization=ck.jwt.tok' })), 'hdr.jwt.tok');
+  assert.equal(extractCloudflareAccessToken(new Headers({ cookie: 'other=1; CF_Authorization=ck.jwt.tok; x=2' })), 'ck.jwt.tok');
+  assert.equal(extractCloudflareAccessToken(new Headers({ cookie: 'CF_Authorization=one; CF_Authorization=two' })), null);
+  assert.equal(hasCloudflareAccessToken(new Headers({ cookie: 'CF_Authorization=ck.jwt.tok' })), true);
+  assert.equal(hasCloudflareAccessToken(new Headers()), false);
+
+  // JWT verification with ephemeral RS256 keypair and JWKS rotation.
+  const gen = () => crypto.subtle.generateKey({ name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' }, true, ['sign', 'verify']);
+  const [kp1, kp2] = await Promise.all([gen(), gen()]);
+  const [jwk1, jwk2] = await Promise.all([crypto.subtle.exportKey('jwk', kp1.publicKey), crypto.subtle.exportKey('jwk', kp2.publicKey)]);
+  const b64u = (v: string | Uint8Array) => Buffer.from(v).toString('base64url');
+  const signJwt = async (priv: CryptoKey, kid: string, payload: Record<string, unknown>, alg = 'RS256') => {
+    const signingInput = `${b64u(JSON.stringify({ alg, typ: 'JWT', kid }))}.${b64u(JSON.stringify(payload))}`;
+    const sig = new Uint8Array(await crypto.subtle.sign('RSASSA-PKCS1-v1_5', priv, new TextEncoder().encode(signingInput)));
+    return `${signingInput}.${b64u(sig)}`;
+  };
+
+  let jwksPhase = 1;
+  clearCloudflareAccessJwksCache();
+  t.after(() => clearCloudflareAccessJwksCache());
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
+    assert.equal(String(input), 'https://example-team.cloudflareaccess.com/cdn-cgi/access/certs');
+    const active = jwksPhase === 1 ? [{ ...jwk1, kid: 'kid-1', kty: 'RSA' }] : [{ ...jwk1, kid: 'kid-1', kty: 'RSA' }, { ...jwk2, kid: 'kid-2', kty: 'RSA' }];
+    return Response.json({ keys: active });
+  });
+
+  const cfg = enabledCfg.cloudflareAccess!;
+  const now = Math.floor(Date.now() / 1000);
+  const baseClaims = { iss: cfg.issuer, aud: cfg.aud, sub: 'sub_user_123', email: 'Owner@Example.COM', exp: now + 300, nbf: now - 10 };
+
+  assert.deepEqual(await verifyCloudflareAccessJwt(cfg, await signJwt(kp1.privateKey, 'kid-1', baseClaims)), { issuer: cfg.issuer, sub: 'sub_user_123', email: 'owner@example.com' });
+  assert.deepEqual(await verifyCloudflareAccessJwt(cfg, await signJwt(kp1.privateKey, 'kid-1', { ...baseClaims, aud: ['other', cfg.aud] })), { issuer: cfg.issuer, sub: 'sub_user_123', email: 'owner@example.com' });
+
+  // Reject invalid claims, algorithm, signature, or email.
+  assert.equal(await verifyCloudflareAccessJwt(cfg, await signJwt(kp1.privateKey, 'kid-1', { ...baseClaims, iss: 'https://evil.cloudflareaccess.com' })), null);
+  assert.equal(await verifyCloudflareAccessJwt(cfg, await signJwt(kp1.privateKey, 'kid-1', { ...baseClaims, aud: 'wrong-aud' })), null);
+  assert.equal(await verifyCloudflareAccessJwt(cfg, await signJwt(kp1.privateKey, 'kid-1', { ...baseClaims, exp: now - 120 })), null);
+  assert.equal(await verifyCloudflareAccessJwt(cfg, await signJwt(kp1.privateKey, 'kid-1', { ...baseClaims, nbf: now + 120 })), null);
+  assert.equal(await verifyCloudflareAccessJwt(cfg, await signJwt(kp1.privateKey, 'kid-1', baseClaims, 'HS256')), null);
+  assert.equal(await verifyCloudflareAccessJwt(cfg, await signJwt(kp1.privateKey, 'kid-1', { ...baseClaims, email: 'not-an-email' })), null);
+  const validTok = await signJwt(kp1.privateKey, 'kid-1', baseClaims);
+  const [hdrSeg, paySeg, sigSeg] = validTok.split('.');
+  const flipped = (sigSeg!.startsWith('A') ? 'B' : 'A') + sigSeg!.slice(1);
+  assert.equal(await verifyCloudflareAccessJwt(cfg, `${hdrSeg}.${paySeg}.${flipped}`), null);
+
+  // Cooldown avoids stale miss spam until reset; fresh lookup after cooldown/cache clear picks up rotated key kid-2.
+  assert.equal(await verifyCloudflareAccessJwt(cfg, await signJwt(kp2.privateKey, 'kid-2', baseClaims)), null);
+  jwksPhase = 2;
+  clearCloudflareAccessJwksCache();
+  assert.deepEqual(await verifyCloudflareAccessJwt(cfg, await signJwt(kp2.privateKey, 'kid-2', baseClaims)), { issuer: cfg.issuer, sub: 'sub_user_123', email: 'owner@example.com' });
+});
 // Count real SQL with the normal 24-row lease and six-send claims on one lane.
 // No stragglers in this workload: advance the result writer on completed claims,
 // not the host's wall clock. The blocked-SES test exercises the partial flush.
