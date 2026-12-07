@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { useLocation } from 'react-router'
-import { Button, ErrorState, Field, Input, PageHeader, SectionHeader, Textarea, fieldError, MutationError } from '../../components/ui'
+import { Link, useLocation } from 'react-router'
+import { Button, ErrorState, Field, Input, PageHeader, SectionHeader, StatusBadge, Textarea, fieldError, MutationError } from '../../components/ui'
 import { postalAddressError } from '../../components/PostalAddress'
 import { useApiMutation, useApiQuery, useRegion, useSession, useWorkspaceAccess } from '../../data/context'
 import { invalidate } from '../../data/invalidation'
@@ -34,6 +34,17 @@ function SignedInSection() {
   if (!session?.identity) return null
   return <section className="section stack settings-group settings-rule"><SectionHeader title="Signed in" actions={<Button onClick={() => session.logout()}>Sign out</Button>} /><dl className="settings-facts"><div><dt>Email</dt><dd>{session.identity.email ? <PrivateAddress value={session.identity.email} /> : '—'}</dd></div><div><dt>{access.multiTenant ? 'Role' : 'Access'}</dt><dd>{access.role ? roleLabel[access.role] : session.identity.permissions.includes('manage') ? 'Administrator' : session.identity.permissions.join(', ')}</dd></div></dl></section>
 }
+function CloudflareEmailSection() {
+  return <section id="sending" className="section stack settings-group">
+    <SectionHeader title="Cloudflare Email" actions={<Link className="ui-button ui-button--secondary ui-button--md" to="/domains">Manage domains</Link>} />
+    <dl className="settings-facts">
+      <div><dt>Provider</dt><dd><StatusBadge status="Cloudflare Email" tone="success" /></dd></div>
+      <div><dt>Outbound</dt><dd>Cloudflare Email Sending (transactional 1-to-1 via Workers EMAIL binding)</dd></div>
+      <div><dt>Inbound</dt><dd>Cloudflare Email Routing (Workers email() handler + R2 storage)</dd></div>
+    </dl>
+    <p className="muted">Domains enabled for Cloudflare Email Sending are added in Domains and verified via public DNS (cf-bounce SPF and DKIM). Marketing campaigns and bulk sends are disabled for Cloudflare Email.</p>
+  </section>
+}
 // Hosted workspaces get the grouped settings (./hosted.tsx). Self-hosted keeps one page: SES regions, webhooks and the
 // workspace; old tab links arrive as #webhooks or #workspace.
 export function SettingsPage() {
@@ -56,8 +67,8 @@ function SelfHostedSettings() {
   const {regionId} = useRegion()
   return <div className="stack settings-ses settings-page">
     <PageHeader title="Settings" />
-    {!access.multiTenant && workspace.isPending ? <><SesSendingSkeleton regionId={regionId} /><WorkspaceFormSkeleton /></> : <>
-      {access.canAdminister && <RegionSetup />}
+    {!access.multiTenant && workspace.isPending ? <>{!access.cloudflareMail && <SesSendingSkeleton regionId={regionId} />}<WorkspaceFormSkeleton /></> : <>
+      {access.canAdminister && (access.cloudflareMail ? <CloudflareEmailSection /> : <RegionSetup />)}
       {access.canAdminister && <WebhooksSection />}
       {workspace.error ? <section id="workspace" className={`section stack settings-group${access.canAdminister ? ' settings-rule' : ''}`}><SectionHeader title="Workspace" /><ErrorState error={workspace.error} onRetry={() => void workspace.refetch()} /></section> : workspace.data && <WorkspaceForm key={workspace.data.id} workspace={workspace.data} ruled={access.canAdminister} />}
       <SignedInSection />
