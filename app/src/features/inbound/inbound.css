@@ -226,7 +226,10 @@ ul.mailbox-attachments button:focus-visible { background: var(--color-control-fo
 .rule-problem > span { flex: none; color: var(--color-danger); }
 /* Try on recent mail: one quiet line; open, the mail takes its room from the editor. */
 .rule-try { display: flex; flex-direction: column; min-width: 0; }
+.rule-try__head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-12); min-height: 44px; }
 .rule-try__button { display: inline-flex; align-items: center; align-self: flex-start; gap: var(--space-6); height: 44px; margin: 0; padding: 0; border: 0; border-radius: var(--radius-xs); background: none; color: var(--color-muted); font: inherit; cursor: pointer; }
+.rule-try__error { margin: 0 0 var(--space-8); }
+.rule-sheet__actions { display: flex; justify-content: flex-end; margin: 0 0 var(--space-8); }
 .rule-try__button:disabled { opacity: 1; cursor: default; }
 .rule-try__button > svg { transition: transform var(--motion-duration) ease-out; }
 .rule-try[data-open] .rule-try__button { color: var(--color-text); }

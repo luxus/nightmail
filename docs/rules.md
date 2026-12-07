@@ -68,7 +68,7 @@ flowchart TD
 
 - A rule error stops evaluation for that recipient. Nightmail discards pending rule actions, marks the message as junk with `ritual-error` (the label keeps its name from before the rename), and uses the existing junk delivery rules. Rule text and regex operations inspect at most the first 65,536 characters. A regex test also spends one step for every 64 bytes of matcher state it builds; a pattern that needs more than 512 KiB of state for a text (many wildcards in a row, for example) is a rule error for that message, so prefer `includes`, anchors and specific words over long runs of `.`.
 - Local actions commit with the message, so nobody sees mail before its final disposition. External calls are queued only after that commit.
-- A dry run (`testRules`) runs the same pipeline on a stored message or pasted MIME inside a rolled-back transaction. It never delivers, never asks the AI and never saves; pass `scores` (or set answers in the dashboard) to see what an AI decision's answer would do.
+- A dry run (`testRules`) runs the same pipeline on a stored message or pasted MIME inside a rolled-back transaction. It never delivers and never saves; by default it does not ask the AI — pass `scores` (or set answers in the dashboard), or pass `evaluateDecisions: true` (**Run AI** / **Ask AI (live)**, capped at 20/min and 500/day per workspace) to evaluate opted-in questions live.
 
 ### Stepping through a dry run
 
@@ -77,7 +77,7 @@ Each trace row has a `timeline`: the evaluation in the order it happened, at mos
 | Step | Fields | Meaning |
 |---|---|---|
 | `condition` | `line`, `column`, `endLine`, `endColumn`, `result` | An `if` or `?:` test, its source span and what it evaluated to. |
-| `decisions` | `line`, `scores` | The AI decision answers the rule read: the `scores` you passed, recorded answers, or each decision's `onError` value. |
+| `decisions` | `line`, `scores` | The AI decision answers the rule read: the `scores` you passed, live or recorded answers, or each decision's `onError` value. |
 | `action` | `line`, `op`, `ref?`, `value?` | `label`, `junk`, `block`, `drop`, `allow`, `inbox.deliver` (`ref: inbox:<key>`) or an endpoint call (`ref: endpoint:<name>`). |
 | `return` | `line` | The `return` that ended the rule. |
 
@@ -207,7 +207,7 @@ if (result.urgent) endpoints.oncall({ text: email.subject })
 - Questions are literal text, fixed when you save, so a message cannot change what is asked. Answers are plain data: use them in any condition.
 - The AI sees the subject, sender, authentication verdicts and up to 8,000 characters of visible text, framed as untrusted evidence. It answers only the declared questions with a closed schema.
 - AI decisions are asked only for opted-in receiving domains or routes. Their attachments may reference at most ten distinct questions across the plan. When the AI cannot answer, the configured `onError` applies. `"defer"` retries for up to 30 minutes from receipt creation, then marks that recipient’s message as junk with `ritual-error`.
-- One call per message answers every question across every rule (up to ten). Dry runs reuse the stored answers or the `scores` you pass, and never ask the AI.
+- One call per message answers every question across every rule (up to ten). Dry runs reuse stored answers or the `scores` you pass by default; pass `evaluateDecisions: true` (capped at 20/min and 500/day per workspace) to evaluate opted-in questions live.
 - AI rules are free. Each call is counted on the `omen` meter (`getBillingUsage` with `meter=decision`) but not charged.
 - `omens(email, …)`, the function's name before the rename, compiles to the same plan: stored sources that use it keep working unchanged.
 
@@ -422,7 +422,7 @@ Backoff starts at 15 seconds and grows ×4 up to 12 hours, with ±25% jitter, ne
 | Save | `saveRule`, `applyRules` (whole config), `attachRules`, `deleteRule`, `restoreRuleVersion` |
 | Recipes | `listRuleRecipes`, `createRuleFromRecipe`, `updateRuleFromRecipe` |
 | Turn on or off | `updateRule` (`enabled`) |
-| Dry run | `testRules` (`messageId` or `mime`, optional `config`, `scores`); each trace row has a step-by-step `timeline` |
+| Dry run | `testRules` (`messageId` or `mime`, optional `config`, `scores`, `evaluateDecisions`); each trace row has a step-by-step `timeline` |
 | Typings and templates | `getRuleTypings`, `listRuleTemplates` |
 | AI decision opt-in | `setDecisionOptIns` |
 | Endpoints | `listEndpoints`, `getEndpoint`, `createEndpoint`, `updateEndpoint`, `deleteEndpoint`, `sendEndpointVerification`, `testEndpoint`, `getEndpointReplyForwarding`, `setEndpointReplyForwarding` (see [/docs/endpoints.md](/docs/endpoints.md)) |

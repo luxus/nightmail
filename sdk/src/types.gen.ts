@@ -5419,7 +5419,7 @@ export type RuleTimelineStep = {
     kind: 'decisions';
     line: number;
     /**
-     * Decision name → the answer the rule read: the scores passed in, recorded answers or each decision’s onError value.
+     * Decision name → the answer the rule read: the scores passed in, live or recorded answers, or each decision’s onError value.
      */
     scores: {
         [key: string]: number | boolean;
@@ -23230,6 +23230,10 @@ export type TestRulesData = {
         scores?: {
             [key: string]: number;
         };
+        /**
+         * Ask the configured AI classifier to evaluate the rule’s decisions(...) questions live (zero retention on the classifier, zero emails sent or stored, zero email bodies logged). Works for both messageId and pasted mime (up to 256 KiB). Capped at 20/min and 500/day per workspace. Cannot be combined with scores.
+         */
+        evaluateDecisions?: boolean;
     };
     path?: never;
     query?: never;
@@ -23296,6 +23300,12 @@ export type TestRulesResponses = {
         }>;
         trace: Array<RuleTraceRow>;
         steps: number;
+        /**
+         * Raw 0–1 classifier scores returned when evaluateDecisions is true, keyed by decision question.
+         */
+        decisionScores?: {
+            [key: string]: number;
+        };
     };
 };
 

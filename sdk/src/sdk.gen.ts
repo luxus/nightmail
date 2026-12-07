@@ -4506,7 +4506,7 @@ export const applyRules = <ThrowOnError extends boolean = false>(options: Option
 /**
  * Test rules on a message
  *
- * Trace saved or proposed rules on a stored message or pasted MIME; never asks the AI or delivers mail.
+ * Trace saved or proposed rules on a stored message or pasted MIME; never delivers or stores mail. Pass evaluateDecisions: true to ask the configured AI classifier live (20/min and 500/day per workspace).
  */
 export const testRules = <ThrowOnError extends boolean = false>(options: Options<TestRulesData, ThrowOnError>): RequestResult<TestRulesResponses, TestRulesErrors, ThrowOnError> => (options.client ?? client).post<TestRulesResponses, TestRulesErrors, ThrowOnError>({
     security: [

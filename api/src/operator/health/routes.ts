@@ -14,6 +14,7 @@ import { postSlack } from '../../standing/reputation-alerts.js';
 import { mentionFor, sendMentioned } from '../mention.js';
 import { evaluateMx, foldMxMinutes, measureMx, mxBlind, MxHealth, type MxMemory, type MxSample } from './mx.js';
 import { alertWords, span } from './explain.js';
+import { heldStream } from '../../sending/hosted-sending.js';
 
 // Health: the system says when something falls behind (docs/operations.md is the runbook).
 //
@@ -114,8 +115,8 @@ const code = (text: string) => '`' + text + '`';
 const id = (value: unknown) => code(safe(value));
 
 type Late = { class: string; type: string; pending: number; oldestSeconds: number };
-/** Direct mail queued and due: how many (of the oldest DIRECT_MAIL.read) and how long the oldest has waited. */
-type DirectMail = { due: number; oldestSeconds: number };
+/** Eligible direct mail queued and due: how many (of the oldest DIRECT_MAIL.read), how long the oldest has waited, distinct workspaces, and whether the scan hit the read cap. */
+type DirectMail = { due: number; oldestSeconds: number; workspaces?: number; capped?: boolean };
 /** Failed jobs of one type with one error: how many are kept (of the newest JOBS.read), and how many failed in the last hour and half hour. */
 type Failed = { type: string; error: string; failed: number; hour: number; half: number };
 type CampaignRow = { id: string; workspaceId: string; state: string; total: number; prepared: number; expanded: number; canceled: number; paced: boolean; rateShare: number | null; waitingReason: string | null; waitingSeconds: number | null;
@@ -165,8 +166,9 @@ const Health = z.object({
   delivery: z.enum(['slack', 'off']).describe('off: no Slack webhook is configured, so alerts are only listed here.'),
   alerts: z.array(Alert).describe('The alerts that are open, oldest first.'),
   queues: z.array(Queue), jobs: z.array(Jobs).nullable(),
-  directMail: z.object({ due: z.number().int().describe('Due now; at most 5,000 are read.'), oldestSeconds: z.number().int(), behind: z.boolean() }).nullable().optional()
-    .describe('Mail sent through the API (not campaign copies) that is queued and due: how many and how long the oldest has waited. Null: the probe failed.'),
+  directMail: z.object({ due: z.number().int().describe('Eligible due now, excluding paused or workspace-paced mail; at most 5,000 rows are read.'), oldestSeconds: z.number().int(),
+    workspaces: z.number().int().optional().describe('Distinct workspaces with eligible due direct mail in the read window.'), behind: z.boolean() }).nullable().optional()
+    .describe('Mail sent through the API (not campaign copies) that is queued, due and not held by its own workspace or sender limit: how many and how long the oldest has waited. Null: the probe failed.'),
   campaigns: z.array(Campaign).nullable(),
   feedbackLagSeconds: z.number().int().nullable().describe('How far behind bounces, complaints and deliveries are applied: the older of the feedback queues’ oldest message and the oldest due feedback job.'),
   routes: z.array(Route).nullable().describe('The last 15 minutes: every route that is behind, then the slowest by p95.'),
@@ -258,10 +260,11 @@ export function evaluate(sample: Sample, memory: Memory, now: number, diskBytes:
 
   let directMail: Rollup['directMail'] = null;
   if (sample.directMail) {
-    const { due, oldestSeconds } = sample.directMail;
+    const { due, oldestSeconds, workspaces } = sample.directMail;
+    const capped = sample.directMail.capped === true || due >= DIRECT_MAIL.read;
     const severity = ageSeverity('mail-behind', due > 0 ? oldestSeconds : 0, DIRECT_MAIL, DIRECT_MAIL.sustain);
-    if (severity) find('mail-behind', null, oldestSeconds, `${count(due)}${due >= DIRECT_MAIL.read ? '+' : ''} due, oldest ${span(oldestSeconds)}.`, DIRECT_MAIL.remindMinutes, severity);
-    directMail = { due, oldestSeconds, behind: behind.has('mail-behind') };
+    if (severity) find('mail-behind', null, oldestSeconds, directMailLine(due, oldestSeconds, workspaces, capped), DIRECT_MAIL.remindMinutes, severity);
+    directMail = { due, oldestSeconds, ...(workspaces === undefined ? {} : { workspaces }), behind: behind.has('mail-behind') };
   } else if (sample.directMail === null) blind.add('mail');
 
   const feedbackQueue = sample.queues.filter(q => q.name === 'feedback' || q.name === 'feedback-priority').map(q => Math.round(q.oldestMs / 1000));
@@ -416,7 +419,113 @@ async function probe<T>(db: Runtime['db'], name: string, read: (tx: DbExecutor) 
 const due = sql`CASE WHEN j.status='running' THEN j.lease_until ELSE j.available_at END`;
 /** The reads of a tick, PROBES of them. Each is bounded by an index and a LIMIT (jobs, campaigns) or by a small table. */
 const PROBES = 6;
-async function measure(runtime: Pick<Runtime, 'db' | 'config'>, queues: QueueSample[], memory: Memory): Promise<Sample> {
+function directMailQuery(config: Pick<Runtime['config'], 'multiTenant' | 'liveEnabled' | 'aws'>): SQL {
+  const tick = sql`date_trunc('minute',statement_timestamp())`, burstFloor = sql`${tick}-interval '1 minute'`;
+  const live = !!(config.liveEnabled && config.aws);
+  if (!config.multiTenant) {
+    return sql`WITH head AS MATERIALIZED (
+        SELECT e.workspace_id,e.sender_id,coalesce(e.scheduled_at,e.created_at) AS due
+        FROM sending_emails e
+        WHERE e.status='queued' AND e.campaign_id IS NULL AND coalesce(e.scheduled_at,e.created_at)<=now()
+        ORDER BY coalesce(e.scheduled_at,e.created_at),e.id LIMIT ${DIRECT_MAIL.read}
+      ), active_senders AS MATERIALIZED (
+        SELECT s.workspace_id,s.sender_id
+        FROM (SELECT DISTINCT workspace_id,sender_id FROM head WHERE sender_id IS NOT NULL) s
+        JOIN senders sp ON sp.id=s.sender_id AND sp.workspace_id=s.workspace_id AND sp.status='active'
+      ), eligible AS (
+        SELECT h.workspace_id,h.due FROM head h
+        WHERE h.sender_id IS NULL OR EXISTS (SELECT 1 FROM active_senders a WHERE a.workspace_id=h.workspace_id AND a.sender_id=h.sender_id)
+      )
+      SELECT count(*)::int AS due,coalesce(greatest(0,extract(epoch FROM now()-min(due))),0)::int AS "oldestSeconds",
+        count(DISTINCT workspace_id)::int AS workspaces,((SELECT count(*) FROM head)>=${DIRECT_MAIL.read}) AS capped
+      FROM eligible`;
+  }
+  return sql`WITH head AS MATERIALIZED (
+      SELECT e.workspace_id,e.region,e.sender_id,e.error_code,
+        coalesce(e.scheduled_at,e.created_at) AS due,
+        coalesce(e.scheduled_at,e.updated_at) AS deferred_at,
+        coalesce(${heldStream(sql`e`)},true) AS held_stream,
+        lower(split_part(e.from_address,'@',2)) AS domain,
+        jsonb_array_length(e.to_addresses)+jsonb_array_length(e.cc_addresses)+jsonb_array_length(e.bcc_addresses) AS cost
+      FROM sending_emails e
+      WHERE e.status='queued' AND e.campaign_id IS NULL AND coalesce(e.scheduled_at,e.created_at)<=now()
+      ORDER BY coalesce(e.scheduled_at,e.created_at),e.id LIMIT ${DIRECT_MAIL.read}
+    ), active_senders AS MATERIALIZED (
+      SELECT s.workspace_id,s.sender_id
+      FROM (SELECT DISTINCT workspace_id,sender_id FROM head WHERE sender_id IS NOT NULL) s
+      JOIN senders sp ON sp.id=s.sender_id AND sp.workspace_id=s.workspace_id AND sp.status='active'
+    ), paused_regions AS MATERIALIZED (
+      SELECT r.workspace_id,r.region
+      FROM (SELECT DISTINCT workspace_id,region FROM head) r
+      JOIN provider_connections pc ON pc.workspace_id=r.workspace_id
+      JOIN provider_connection_regions pcr ON pcr.connection_id=pc.id AND pcr.region=r.region
+      WHERE pcr.sending_state<>'ready' OR (pc.kind='shared' AND ${live} AND pcr.tenant_state<>'ready')
+    ), domains AS MATERIALIZED (
+      SELECT d.workspace_id,d.domain,coalesce(dm.used,0) AS mkt_used,coalesce(dt.used,0) AS tx_used
+      FROM (SELECT DISTINCT workspace_id,domain FROM head) d
+      LEFT JOIN hosted_burst_windows dm ON dm.workspace_id=d.workspace_id AND dm.scope=d.domain AND dm.minute>=${burstFloor}
+      LEFT JOIN hosted_burst_windows dt ON dt.workspace_id=d.workspace_id AND dt.scope='#tx:'||d.domain AND dt.minute>=${burstFloor}
+      WHERE dm.used IS NOT NULL OR dt.used IS NOT NULL
+    ), owners AS MATERIALIZED (
+      SELECT q.workspace_id,sp.sponsor,
+        coalesce(pc.paused_at IS NOT NULL OR (pc.id IS NOT NULL AND pc.state<>'ready') OR sh.hold='pause',false) AS paused,
+        CASE WHEN q.has_held_stream AND pc.paused_at IS NULL AND (pc.id IS NULL OR pc.state='ready')
+          THEN coalesce(sh.hold IS NOT NULL OR (pc.kind='shared' AND (pc.marketing_held_at IS NOT NULL OR coalesce(ss.marketing_hold,false) OR ss.step IN ('restrict','pause')) AND hosted_marketing_held(q.workspace_id)),false)
+          ELSE false END AS marketing_held,
+        p.cap,p.tx_cap,coalesce(p.pool_paced AND g.key IS NULL,false) AS split_tx,
+        coalesce(bm.used,0) AS mkt_used,coalesce(bt.used,0) AS tx_used,
+        coalesce(bsm.used,0) AS sp_mkt_used,coalesce(bst.used,0) AS sp_tx_used,
+        CASE WHEN g.key IS NOT NULL THEN g.cap-g.used END AS growth_left
+      FROM (SELECT workspace_id,bool_or(held_stream) AS has_held_stream FROM head GROUP BY workspace_id) q
+      LEFT JOIN workspaces w ON w.id=q.workspace_id
+      LEFT JOIN provider_connections pc ON pc.workspace_id=q.workspace_id
+      LEFT JOIN sender_standing ss ON ss.workspace_id=q.workspace_id AND pc.kind='shared'
+      CROSS JOIN LATERAL (SELECT CASE WHEN w.quota_sponsor IS NOT NULL AND NOT coalesce(w.exempt_hosted_quotas,false)
+        AND pc.paused_at IS NULL AND (pc.id IS NULL OR pc.state='ready') THEN hosted_sponsor_hold(q.workspace_id) END AS hold) sh
+      CROSS JOIN LATERAL (SELECT CASE WHEN pc.kind='shared' AND pc.paused_at IS NULL AND pc.state='ready' AND NOT coalesce(w.exempt_hosted_quotas,false)
+        AND (w.send_cap_override IS NULL OR w.send_cap_override_expires_at<=now()) THEN w.quota_sponsor END AS sponsor) sp
+      LEFT JOIN hosted_burst_windows bm ON bm.workspace_id=q.workspace_id AND bm.scope='' AND bm.minute>=${burstFloor} AND pc.kind='shared'
+      LEFT JOIN hosted_burst_windows bt ON bt.workspace_id=q.workspace_id AND bt.scope='#tx' AND bt.minute>=${burstFloor} AND pc.kind='shared'
+      LEFT JOIN hosted_burst_windows bsm ON bsm.workspace_id=sp.sponsor AND bsm.scope='#sponsor' AND bsm.minute>=${burstFloor}
+      LEFT JOIN hosted_burst_windows bst ON bst.workspace_id=sp.sponsor AND bst.scope='#sponsor:tx' AND bst.minute>=${burstFloor}
+      LEFT JOIN LATERAL hosted_growth(q.workspace_id) g ON pc.kind='shared' AND pc.paused_at IS NULL AND pc.state='ready'
+        AND ss.growth_until>now() AND ss.growth_cap IS NOT NULL AND NOT coalesce(w.exempt_hosted_quotas,false)
+      CROSS JOIN LATERAL (SELECT pc.kind='shared' AND pc.paused_at IS NULL AND pc.state='ready' AND NOT coalesce(w.exempt_hosted_quotas,false)
+        AND (bm.used IS NOT NULL OR bt.used IS NOT NULL OR bsm.used IS NOT NULL OR bst.used IS NOT NULL
+          OR EXISTS (SELECT 1 FROM domains d WHERE d.workspace_id=q.workspace_id)) AS active_burst) ab
+      CROSS JOIN LATERAL (SELECT
+        CASE WHEN ab.active_burst THEN hosted_minute_cap(q.workspace_id) END AS cap,
+        CASE WHEN ab.active_burst THEN hosted_tx_minute_cap(q.workspace_id) END AS tx_cap,
+        CASE WHEN ab.active_burst THEN coalesce(hosted_pool_paced(q.workspace_id),false) ELSE false END AS pool_paced) p
+    ), eligible AS (
+      SELECT h.workspace_id,h.due
+      FROM head h
+      JOIN owners o ON o.workspace_id=h.workspace_id
+      LEFT JOIN domains dm ON dm.workspace_id=h.workspace_id AND dm.domain=h.domain
+      CROSS JOIN LATERAL (SELECT (o.split_tx AND NOT h.held_stream) AS split) st
+      CROSS JOIN LATERAL (SELECT
+        CASE WHEN st.split THEN o.tx_cap ELSE o.cap END AS cap,
+        CASE WHEN st.split THEN o.tx_used ELSE o.mkt_used END AS used,
+        CASE WHEN st.split THEN coalesce(dm.tx_used,0) ELSE coalesce(dm.mkt_used,0) END AS dom_used,
+        CASE WHEN st.split THEN o.sp_tx_used ELSE o.sp_mkt_used END AS sp_used) b
+      WHERE (h.sender_id IS NULL OR EXISTS (SELECT 1 FROM active_senders a WHERE a.workspace_id=h.workspace_id AND a.sender_id=h.sender_id))
+        AND NOT o.paused
+        AND NOT EXISTS (SELECT 1 FROM paused_regions pr WHERE pr.workspace_id=h.workspace_id AND pr.region=h.region)
+        AND NOT (o.marketing_held AND h.held_stream)
+        AND (o.growth_left IS NULL OR (o.growth_left>0 AND h.cost<=o.growth_left))
+        AND NOT coalesce(h.error_code='HOSTED_BURST_LIMIT' AND h.deferred_at>=${burstFloor},false)
+        AND (b.cap IS NULL OR h.cost=0 OR (
+          b.used+h.cost<=b.cap
+          AND b.dom_used+h.cost<=greatest(50,b.cap/2)
+          AND (o.sponsor IS NULL OR b.sp_used+h.cost<=b.cap)
+        ))
+    )
+    SELECT count(*)::int AS due,coalesce(greatest(0,extract(epoch FROM now()-min(due))),0)::int AS "oldestSeconds",
+      count(DISTINCT workspace_id)::int AS workspaces,((SELECT count(*) FROM head)>=${DIRECT_MAIL.read}) AS capped
+    FROM eligible`;
+}
+
+export async function measure(runtime: Pick<Runtime, 'db' | 'config'>, queues: QueueSample[], memory: Memory): Promise<Sample> {
   const { db, config } = runtime;
   // The due head of each job class through jobs_ready_page, at most JOBS.read rows a class.
   const late = await probe(db, 'jobs_late', async tx => (await tx.execute<Late>(sql`SELECT k.class,d.type,count(*)::int AS pending,greatest(0,extract(epoch FROM now()-min(d.due)))::int AS "oldestSeconds"
@@ -427,10 +536,9 @@ async function measure(runtime: Pick<Runtime, 'db' | 'config'>, queues: QueueSam
   const failed = await probe(db, 'jobs_failed', async tx => (await tx.execute<Failed>(sql`SELECT type,coalesce(last_error,'') AS error,count(*)::int AS failed,
       count(*) FILTER (WHERE available_at>now()-make_interval(mins=>${JOBS.failedHourMinutes}))::int AS hour,count(*) FILTER (WHERE available_at>now()-make_interval(mins=>${JOBS.failedWindowMinutes}))::int AS half
     FROM (SELECT type,last_error,available_at FROM jobs WHERE status='failed' ORDER BY available_at DESC LIMIT ${JOBS.read}) f GROUP BY 1,2`)).rows);
-  // Direct mail that is due, oldest first, through sending_emails_direct_due (migration 594).
-  const directMail = await probe(db, 'direct_mail', async tx => (await tx.execute<DirectMail>(sql`SELECT count(*)::int AS due,coalesce(greatest(0,extract(epoch FROM now()-min(d.due))),0)::int AS "oldestSeconds"
-    FROM (SELECT coalesce(scheduled_at,created_at) AS due FROM sending_emails WHERE status='queued' AND campaign_id IS NULL AND coalesce(scheduled_at,created_at)<=now()
-      ORDER BY coalesce(scheduled_at,created_at) LIMIT ${DIRECT_MAIL.read}) d`)).rows[0] ?? null);
+  // Eligible direct mail that is due, oldest first, through sending_emails_direct_due (migration 594),
+  // excluding mail intentionally held or paced by its own workspace/sender (matching sending/claim.ts leaseDue).
+  const directMail = await probe(db, 'direct_mail', async tx => (await tx.execute<DirectMail>(directMailQuery(config))).rows[0] ?? null);
   // Campaigns that are preparing or sending, and those paused in the last day, through sending_campaigns_running. The
   // account's rate comes from the account (provider_account_limits; a self-hosted installation's own limits), and the
   // workspace's kind from its connection: never from the view the release planner reads, which is selected only to be
@@ -480,9 +588,18 @@ async function measure(runtime: Pick<Runtime, 'db' | 'config'>, queues: QueueSam
   return { queues, late, failed, directMail, campaigns, counters, database, ...(mx === undefined ? {} : { mx }) };
 }
 
+function directMailLine(due: number, oldestSeconds: number, workspaces: number | undefined, capped: boolean): string {
+  const plus = capped ? '+' : '', noun = due === 1 && !capped ? 'email' : 'emails', age = span(oldestSeconds);
+  if (workspaces === 1) return capped
+    ? `${count(due)}+ direct emails queued in at least 1 workspace (oldest ${age})`
+    : `${count(due)} direct ${noun} queued in 1 workspace (oldest ${age}; other workspaces clear)`;
+  if (workspaces !== undefined && workspaces > 1)
+    return `${count(due)}${plus} direct emails queued across ${count(workspaces)}${plus} workspaces (oldest ${age})`;
+  return `${count(due)}${plus} direct ${noun} queued (oldest ${age})`;
+}
 const runbookOf = (kind: Kind) => `docs/operations.md#${KINDS[kind].section === 'ses' ? 'ses-capacity' : kind}`;
 const queueLabel = (key: string) => key === 'queue-behind:feedback-priority' ? 'Bounce and complaint reports' : 'Delivery reports';
-function openLine(f: Finding) {
+export function openLine(f: Finding) {
   if (KINDS[f.kind].section === 'ses') return f.words;
   // An own-MX alert's words are its whole sentence.
   if (KINDS[f.kind].section === 'mx') return f.words.replaceAll('`', '');
@@ -491,7 +608,7 @@ function openLine(f: Finding) {
     case 'queue-behind': return `${queueLabel(f.key)} are ${span(f.value)} behind`;
     case 'dead-letters': return `${subject} has ${count(f.value)} ${f.value === 1 ? 'message' : 'messages'} to recover`;
     case 'jobs-behind': return `${subject} jobs are ${span(f.value)} behind`;
-    case 'mail-behind': return `Direct mail is ${span(f.value)} behind`;
+    case 'mail-behind': return f.words;
     case 'jobs-failed': return `${count(f.value)} ${subject} ${f.value === 1 ? 'job failed' : 'jobs failed'} in the last hour`;
     case 'campaign-slow': return `Campaign ${subject} has stopped releasing mail`;
     case 'campaign-bounces': return `Campaign ${f.words.replaceAll('`', '')}`;
@@ -508,8 +625,9 @@ function openLine(f: Finding) {
     default: return `${KINDS[f.kind].label}: ${f.words.replaceAll('`', '')}`;
   }
 }
-function clearLine(key: string, kind: Kind) {
+export function clearLine(key: string, kind: Kind) {
   if (kind === 'queue-behind') return `${queueLabel(key)} have caught up`;
+  if (kind === 'mail-behind') return 'Direct mail queue is clear';
   if (kind === 'database-refusing') return 'Database writes are working again';
   const subject = key.slice(kind.length + 1);
   return `Resolved: ${KINDS[kind].label.toLowerCase()}${subject ? ` (${subject})` : ''}`;

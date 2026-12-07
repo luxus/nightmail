@@ -188,7 +188,7 @@ export const guides: Guide[] = [
       </Section>
       <Section title="AI decisions">
         <p><code>decisions(email, {'{'} name: &quot;question&quot; {'}'})</code> returns 0–1 scores (or booleans with <code>threshold</code>). One free request per email covers up to 10 distinct questions across rules.</p>
-        <p>Runs only on opted-in hosts/routes (<strong>AI decisions can read mail at</strong>); elsewhere and in dry runs, returns the default.</p>
+        <p>Runs only on opted-in hosts/routes (<strong>AI decisions can read mail at</strong>); elsewhere and in default dry runs, returns the default. Pass <code>evaluateDecisions: true</code> (or click <strong>Run AI</strong> / choose <strong>Ask AI (live)</strong> in the dashboard) to evaluate dry runs live, capped at 20/min and 500/day per workspace.</p>
       </Section>
       <Section title="Sender lists">
         <p>Edit below the rule (<code>vip: ceo@example.com, @partner.example</code>). Check with <code>lists.has(&quot;vip&quot;, email.from.address)</code>.</p>

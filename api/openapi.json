@@ -14236,7 +14236,7 @@
                     }
                   ]
                 },
-                "description": "Decision name → the answer the rule read: the scores passed in, recorded answers or each decision’s onError value."
+                "description": "Decision name → the answer the rule read: the scores passed in, live or recorded answers, or each decision’s onError value."
               }
             },
             "required": [
@@ -55810,7 +55810,7 @@
         ],
         "operationId": "testRules",
         "summary": "Test rules on a message",
-        "description": "Trace saved or proposed rules on a stored message or pasted MIME; never asks the AI or delivers mail.",
+        "description": "Trace saved or proposed rules on a stored message or pasted MIME; never delivers or stores mail. Pass evaluateDecisions: true to ask the configured AI classifier live (20/min and 500/day per workspace).",
         "requestBody": {
           "required": true,
           "content": {
@@ -55981,6 +55981,10 @@
                       "minimum": 0,
                       "maximum": 1
                     }
+                  },
+                  "evaluateDecisions": {
+                    "type": "boolean",
+                    "description": "Ask the configured AI classifier to evaluate the rule’s decisions(...) questions live (zero retention on the classifier, zero emails sent or stored, zero email bodies logged). Works for both messageId and pasted mime (up to 256 KiB). Capped at 20/min and 500/day per workspace. Cannot be combined with scores."
                   }
                 },
                 "additionalProperties": false
@@ -56014,6 +56018,15 @@
                     },
                     "steps": {
                       "type": "number"
+                    },
+                    "decisionScores": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1
+                      },
+                      "description": "Raw 0–1 classifier scores returned when evaluateDecisions is true, keyed by decision question."
                     }
                   },
                   "required": [
