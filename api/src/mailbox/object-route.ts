@@ -1,7 +1,7 @@
 import { createHmac, hkdfSync, timingSafeEqual } from 'node:crypto';
 import { ApiError } from '../core/errors.js';
 import type { App, Runtime } from '../core/types.js';
-import { assertMailKey, r2MailObjects } from './objects.js';
+import { assertMailKey, mailObjectsFor, r2MailObjects } from './objects.js';
 import { sql } from 'drizzle-orm';
 
 const tag = (secret: string, data: string) =>
@@ -9,10 +9,10 @@ const tag = (secret: string, data: string) =>
     .update(data)
     .digest('base64url');
 const missing = () => new ApiError(404, 'MAILBOX_OBJECT_NOT_FOUND', 'This download is unavailable.');
-export function mailObjectUrl(runtime: Runtime, w: string, k: string, f: string, t: string,inbox?:string) {
+export function mailObjectUrl(runtime: Runtime, w: string, k: string, f: string, t: string, inbox?: string, bucket?: string) {
   assertMailKey(w, k);
   const e = Math.floor(Date.now() / 1000) + 300,
-    data = Buffer.from(JSON.stringify({ w, k, f, t, e,inbox })).toString('base64url');
+    data = Buffer.from(JSON.stringify({ w, k, f, t, e, inbox, ...(bucket ? { b: bucket } : {}) })).toString('base64url');
   return {
     url: `${runtime.config.publicUrl}/v1/objects/${data}.${tag(runtime.config.authSecret, data)}`,
     expiresAt: new Date(e * 1000).toISOString(),
@@ -27,11 +27,13 @@ async function openMailObject(runtime: Runtime, token: string, workspace?: strin
   if (token.length > 8192 || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/.test(token)) throw missing();
   const [data, mac] = token.split('.');
   if (!timingSafeEqual(Buffer.from(mac), Buffer.from(tag(runtime.config.authSecret, data)))) throw missing();
-  const { w, k, t, f, e,inbox } = JSON.parse(Buffer.from(data, 'base64url').toString());
-  if (!Number.isSafeInteger(e) || e <= Date.now() / 1000 || !runtime.mailR2 || (workspace !== undefined && w !== workspace)) throw missing();
+  const { w, k, t, f, e, inbox, b } = JSON.parse(Buffer.from(data, 'base64url').toString());
+  const useLocal = b === 'local:' || (!b && !runtime.mailR2);
+  if (!Number.isSafeInteger(e) || e <= Date.now() / 1000 || (useLocal ? runtime.config.mailProvider !== 'cloudflare' : !runtime.mailR2) || (workspace !== undefined && w !== workspace)) throw missing();
   const bound=inbox??(k.startsWith('e/')?k.split('/')[2]:null);
   if(bound&&!(await runtime.db.execute(sql`SELECT FROM mailboxes WHERE workspace_id=${w} AND id=${bound} AND (delete_after IS NULL OR delete_after>statement_timestamp())`)).rowCount)throw missing();
-  const body = await r2MailObjects(w, runtime.mailR2.bucket).get(k);
+  const store = useLocal ? mailObjectsFor(runtime, w, 'local:') : r2MailObjects(w, runtime.mailR2!.bucket);
+  const body = await store.get(k);
   if (!body) throw missing();
   return new Response(body, {
     headers: {

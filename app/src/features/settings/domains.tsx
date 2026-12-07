@@ -30,8 +30,10 @@ function downloadDnsRecords(domain: string, records: DnsRecord[]) {
 
 // What sending setup still waits for, beside its status; null once it waits for nothing.
 function sendingNote(domain: Domain) {
-  const ownership = recordsFor(domain, 'sending').filter(record => record.type === 'TXT')
-  const parts = [domain.dkimStatus && domain.dkimStatus !== 'verified' && `DKIM ${domain.dkimStatus}`, ownership.length > 0 && !ownership.every(record => record.status === 'verified') && 'Ownership pending', ['pending', 'failed'].includes(domain.mailFromStatus) && `MAIL FROM ${domain.mailFromStatus}`].filter(Boolean)
+  const sendingTxts = recordsFor(domain, 'sending').filter(record => record.type === 'TXT')
+  const spf = sendingTxts.filter(record => /^v=spf1(?:\s|$)/i.test(record.value))
+  const ownership = sendingTxts.filter(record => !record.name.includes('._domainkey.') && !/^v=spf1(?:\s|$)/i.test(record.value))
+  const parts = [domain.dkimStatus && domain.dkimStatus !== 'verified' && `DKIM ${domain.dkimStatus}`, spf.length > 0 && !spf.every(record => record.status === 'verified') && 'SPF pending', ownership.length > 0 && !ownership.every(record => record.status === 'verified') && 'Ownership pending', ['pending', 'failed'].includes(domain.mailFromStatus) && `MAIL FROM ${domain.mailFromStatus}`].filter(Boolean)
   return parts.length ? parts.join(' · ') : domain.status === 'verified' ? null : 'Waiting for DNS'
 }
 
@@ -97,8 +99,9 @@ function DomainsList() {
   const { regionId } = useRegion()
   const [params, setParams] = useSearchParams(), then = returnTo(params)
   const warm = usePrefetchQueries()
-  const { multiTenant } = useWorkspaceAccess()
-  const columns = domainColumns(multiTenant)
+  const { multiTenant, cloudflareMail } = useWorkspaceAccess()
+  const hideRegion = multiTenant || cloudflareMail
+  const columns = domainColumns(hideRegion)
   const navigate = useNavigate()
   const [pageState, setPageState] = useState({ regionId, page: 1 })
   const page = pageState.regionId === regionId ? pageState.page : 1
@@ -131,12 +134,12 @@ function DomainsList() {
   return <div className="stack">
     <PageHeader title="Domains" actions={<Button variant="primary" onClick={() => openCreate()} data-analytics="domains/add">Add domain</Button>} />
     {domains.error ? <ErrorState error={domains.error} onRetry={() => void domains.refetch()} /> : <>
-      <DataTable className="domains-table" loading={domains.isPending || (inbound.isPending && !inbound.error)} skeletonRows={3} minRows={3} rows={builtinFirst(domains.data?.items ?? [])} rowKey={row => row.id} rowHref={row => `/domains/${row.id}`} onRowIntent={row => void warm([queries.domain(row.id)])} empty={<EmptyState title={multiTenant ? 'No domains' : 'No domains in this region'} action={<Button onClick={() => openCreate()}>Add domain</Button>} />} columns={[
+      <DataTable className="domains-table" loading={domains.isPending || (inbound.isPending && !inbound.error)} skeletonRows={3} minRows={3} rows={builtinFirst(domains.data?.items ?? [])} rowKey={row => row.id} rowHref={row => `/domains/${row.id}`} onRowIntent={row => void warm([queries.domain(row.id)])} empty={<EmptyState title={hideRegion ? 'No domains' : 'No domains in this region'} description={cloudflareMail ? 'Add a domain enabled for Cloudflare Email Sending to verify its DNS records.' : undefined} action={<Button onClick={() => openCreate()}>Add domain</Button>} />} columns={[
         { ...columns[0], render: row => <span className="domain-name-cell"><span className="domain-name" title={row.name}>{row.name}</span>{row.builtIn && <BuiltinBadge />}</span> },
         { ...columns[1], render: row => <SendingCell domain={row} /> },
         { ...columns[2], render: row => <ReceivingCell domain={row} receiving={receivingOf(row.id)} unknown={!!inbound.error} />, cardRender: row => <ReceivingCell domain={row} receiving={receivingOf(row.id)} unknown={!!inbound.error} card /> },
         { ...columns[3], render: row => { const r = receivingOf(row.id); return r && r.status !== 'off' && r.status !== 'disabled' ? <Link to={`/receiving?domain=${encodeURIComponent(r.name)}`} onClick={event => event.stopPropagation()}>{r.addressCount.toLocaleString('en-US')}</Link> : <span className="muted" title={inbound.error ? 'Couldn’t load receiving status' : undefined}>—</span> } },
-        ...multiTenant ? [] : [{ ...columns[4], render: (row: Domain) => row.regionId }],
+        ...hideRegion ? [] : [{ ...columns[4], render: (row: Domain) => row.regionId }],
       ]} />
       {domains.isPending ? <PaginationSkeleton /> : <Pagination page={page} pageSize={10} total={domains.data.total} nextCursor={domains.data.nextCursor} onPageChange={next => setPageState({ regionId, page: next })} />}
     </>}
@@ -145,7 +148,7 @@ function DomainsList() {
         {quota && quota.used >= quota.limit && !create.error && <Alert tone="warning">{`This workspace has ${quota.used.toLocaleString('en-US')} of its ${quota.limit.toLocaleString('en-US')} domains. Remove one, or ask support for a higher limit.`}</Alert>}
         <MutationError error={create.error} />
         <Field label="Domain name" htmlFor="domain-name" error={invalid || fieldError(create.error, 'name')}><Input id="domain-name" autoFocus required value={name} onChange={event => setName(event.target.value)} disabled={create.isPending} placeholder="updates.acme.com" /></Field>
-        {!multiTenant && <Field label="Sending region" htmlFor="domain-region"><Input id="domain-region" value={regionId} readOnly /></Field>}
+        {!hideRegion && <Field label="Sending region" htmlFor="domain-region"><Input id="domain-region" value={regionId} readOnly /></Field>}
       </form>
     </Dialog>
   </div>
@@ -160,7 +163,7 @@ function DomainDetail() {
   const { id = '' } = useParams()
   const navigate = useNavigate()
   const { regionId, setRegionId } = useRegion()
-  const { multiTenant } = useWorkspaceAccess()
+  const { multiTenant, cloudflareMail } = useWorkspaceAccess()
   const hosted = useSession()?.identity?.connection?.kind === 'shared'
   const [recheckUntil, setRecheckUntil] = useState(0)
   // Set when Delete is confirmed, before the DELETE goes out: every read of the domain below stops (no poll, no focus
@@ -279,15 +282,15 @@ function DomainDetail() {
     <PageHeader title={current.name} backTo={then || '/domains'} actions={<>
       <StatusBadge status={state.status} tone={state.tone} />
       <Button className="domain-check" disabled={resting} aria-busy={verify.isPending || undefined} onClick={() => void checkNow()} data-analytics="domains/check"><span data-active={!resting || undefined}>Check now</span><span data-active={resting || undefined} aria-hidden={!resting || undefined}>Checking…</span></Button>
-      {!hosted && <a className="ui-button ui-button--secondary ui-button--md" href={sesUrl} target="_blank" rel="noreferrer">Open in SES</a>}
+      {!hosted && !cloudflareMail && <a className="ui-button ui-button--secondary ui-button--md" href={sesUrl} target="_blank" rel="noreferrer">Open in SES</a>}
       {multiTenant && <Button variant="danger" onClick={() => { remove.reset(); setDeleteOpen(true) }}>Delete domain</Button>}
     </>} />
     <MutationError error={verify.error ?? choose.error} />
     {renameKept && <Alert tone="warning" title={`${renameKept.name} was added, but ${current.name} wasn’t deleted`}>Delete it with Delete domain, or <Link to={`/domains/${renameKept.id}`}>open {renameKept.name}</Link>.</Alert>}
-    {!multiTenant && regionId !== current.regionId && <Alert tone="info">This domain belongs to {current.regionId}. <Button variant="ghost" onClick={() => setRegionId(current.regionId)}>Switch to {current.regionId}</Button></Alert>}
+    {!multiTenant && !cloudflareMail && regionId !== current.regionId && <Alert tone="info">This domain belongs to {current.regionId}. <Button variant="ghost" onClick={() => setRegionId(current.regionId)}>Switch to {current.regionId}</Button></Alert>}
     {gap ? <DomainSetupAlert domain={current} gap={gap} page actions={gap.noDns && multiTenant && <><Button size="sm" onClick={openRename}>Change name</Button><Button size="sm" variant="danger" onClick={() => { remove.reset(); setDeleteOpen(true) }}>Delete domain</Button></>} /> : recordsCorrect(current, pressed) && <RecordsCorrectAlert />}
     <div className="domain-sections">
-      <DomainRecords domain={current} setup={dns.setup} checks={pressed ?? dnsChecks(current)} hideSummary={Boolean(gap)} receivingView={multiTenant ? { off: receiving.data?.status === 'off', actions: receivingActions } : undefined} mailFrom={{ onEdit: openMailFrom, onRemove: () => { removeMailFrom.reset(); setRemovingMailFrom({ open: true, name: current.mailFromDomain ?? '' }) } }} actions={current.records.length > 0 && <Button onClick={() => downloadDnsRecords(current.name, current.records)}>Download .txt</Button>} />
+      <DomainRecords domain={current} setup={dns.setup} checks={pressed ?? dnsChecks(current)} hideSummary={Boolean(gap)} receivingView={multiTenant ? { off: receiving.data?.status === 'off', actions: receivingActions } : undefined} mailFrom={cloudflareMail ? undefined : { onEdit: openMailFrom, onRemove: () => { removeMailFrom.reset(); setRemovingMailFrom({ open: true, name: current.mailFromDomain ?? '' }) } }} actions={current.records.length > 0 && <Button onClick={() => downloadDnsRecords(current.name, current.records)}>Download .txt</Button>} />
       <DnsWaitNote domain={current} />
       {multiTenant && <ReceivingSettings domainId={id} domainName={current.name} receiving={receiving} hosts={hosts} onCheck={checkFromMx} />}
       {!multiTenant && <MailboxReceiving domainId={id} domainName={current.name} />}
@@ -333,6 +336,7 @@ const BUILTIN_INBOX = 'hello'
 
 // Self-hosted receiving. Enabling it on a domain that isn't verified yet is refused by the API, which says so inline.
 function MailboxReceiving({ domainId, domainName }: { domainId: string; domainName: string }) {
+  const { cloudflareMail } = useWorkspaceAccess()
   const receiving = useApiQuery(['mailbox-domain', domainId], (api, signal) => api.mailboxes.domain(domainId, signal), { interval: state => state && ['provisioning', 'waiting_for_mx', 'disabling'].includes(state.status) ? 30_000 : false })
   const enable = useApiMutation((api, force: boolean) => api.mailboxes.enableDomain(domainId, { force }), 'Receiving setup started', false, invalidate.mailboxDomains, domainId)
   const disable = useApiMutation((api, _: void) => api.mailboxes.disableDomain(domainId), 'Receiving turned off', false, invalidate.mailboxDomains, domainId)
@@ -360,15 +364,15 @@ function MailboxReceiving({ domainId, domainName }: { domainId: string; domainNa
     {state && status && on && <>
       <dl className="settings-facts domain-facts">
         <div><dt>Status</dt><dd><StatusBadge status={status.label} tone={status.tone} /></dd></div>
-        <div><dt>Region</dt><dd>{state.region}</dd></div>
+        {!cloudflareMail && <div><dt>Region</dt><dd>{state.region}</dd></div>}
       </dl>
       {state.lastError && <Alert tone="danger">{state.lastError}</Alert>}
-      {state.status === 'provisioning' && <Alert tone="info">Setting up S3, SNS and the SES receipt rule. This takes about a minute.</Alert>}
-      {state.mx && state.status !== 'provisioning' && <Alert tone={mxTone(state.mx.state)}>{state.mx.message}</Alert>}
+      {state.status === 'provisioning' && <Alert tone="info">{cloudflareMail ? 'Checking Cloudflare Email Routing MX records.' : 'Setting up S3, SNS and the SES receipt rule. This takes about a minute.'}</Alert>}
+      {state.mx && state.status !== 'provisioning' && <Alert tone={mxTone(state.mx.state)}>{cloudflareMail && state.status === 'active' ? `${state.mx.message} Route incoming addresses in Cloudflare Email Routing to the Nightmail Worker to deliver inbound mail.` : state.mx.message}</Alert>}
       <DnsRecordTable domain={domainName} rows={records.map(record => recordRow(record))} />
       {hosts.data && <ReceivingHosts domainId={domainId} domainName={domainName} hosts={hosts.data} title={<h3>Hosts</h3>} />}
     </>}
     <ConfirmDialog open={!!conflict} onOpenChange={open => { if (!open) setConflict(null) }} title={`Move mail for ${domainName}?`} description={`${conflict ?? ''} Mail stops arriving at that provider once the MX record changes.`} confirmLabel="Enable anyway" danger onConfirm={() => enable.mutateAsync(true)} />
-    <ConfirmDialog open={disableOpen} onOpenChange={setDisableOpen} title={`Stop receiving on ${domainName}?`} description="SES stops accepting mail for this domain. Addresses and stored messages are kept." confirmLabel="Turn off" danger onConfirm={() => disable.mutateAsync()} />
+    <ConfirmDialog open={disableOpen} onOpenChange={setDisableOpen} title={`Stop receiving on ${domainName}?`} description={cloudflareMail ? 'Nightmail stops accepting inbound mail for this domain. Addresses, stored messages, and Cloudflare Email Routing rules are kept.' : 'SES stops accepting mail for this domain. Addresses and stored messages are kept.'} confirmLabel="Turn off" danger onConfirm={() => disable.mutateAsync()} />
   </section>
 }

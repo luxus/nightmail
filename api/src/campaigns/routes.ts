@@ -8,6 +8,7 @@ import type { App, Ctx } from '../core/types.js';
 import { actor } from '../core/access.js';
 import { errors, wrapModuleLoad, ApiError, denied, notFound } from '../core/errors.js';
 import { region } from '../core/ses.js';
+import { cloudflareTransactionalOnlyError } from '../adapters/cloudflare-email.js';
 import { wakeWebhooks } from '../core/jobs.js';
 import { CAMPAIGN_ACTIVE, reviseCampaign, campaignEditable, campaignResumable, runningState, resumeCampaign, clearProbe, restrictToDelivered, queueCampaignRun, setCampaignPacing, wakeCampaignRun, unscheduleCampaign, retireCampaignRun, rescheduleCampaign } from '../core/states.js';
 import { roomName, ADMISSION_MS } from './room-protocol.js';
@@ -212,6 +213,7 @@ export function registerCampaigns(app: App) {
     const input = c.req.valid('json');
     // While senders are off senderId is not a field of this body: refused as the strict schema would, before anything else.
     if (!c.env.config.senders && input.senderId !== undefined) throw unknownSenderField();
+    if (c.env.config.mailProvider === 'cloudflare') throw cloudflareTransactionalOnlyError();
     const a = actor(c, 'send'), campaignId = c.req.valid('param').id;
     // With its key claimed, read and render the draft, then admit the test in one statement that locks the campaign
     // and requires the revision it rendered. A replay rechecks that the caller may still read the campaign.
@@ -265,7 +267,9 @@ export function registerCampaigns(app: App) {
     return c.json(Campaign.parse((await campaignViews(c.env, a, [row]))[0]!), 200);
   };
   app.openapi(createRoute({ method: 'post', path: '/v1/campaigns/{id}/pause', operationId: 'pauseCampaign', description: 'Stop releasing new recipients. Queued mail (a few seconds of the send rate) still dispatches. Resume continues from the same position; cancel still works while paused.', tags: ['Campaigns'], security, request: { params: IdParams, body: json(z.object({}).strict()) }, responses: { 200: response(Campaign), ...errors } }), async c => control(c, pausing(c)));
-  app.openapi(createRoute({ method: 'post', path: '/v1/campaigns/{id}/resume', operationId: 'resumeCampaign', description: 'Continue releasing recipients from where a paused campaign stopped, or where a campaign that failed after releasing some recipients stopped (it continues on the same frozen snapshot, never a new one). After an automatic pause, the next health check runs 30 minutes later.', tags: ['Campaigns'], security, request: { params: IdParams, body: json(z.object({}).strict()) }, responses: { 200: response(Campaign), ...errors } }), async c => control(c, async (db, a, campaign) => {
+  app.openapi(createRoute({ method: 'post', path: '/v1/campaigns/{id}/resume', operationId: 'resumeCampaign', description: 'Continue releasing recipients from where a paused campaign stopped, or where a campaign that failed after releasing some recipients stopped (it continues on the same frozen snapshot, never a new one). After an automatic pause, the next health check runs 30 minutes later.', tags: ['Campaigns'], security, request: { params: IdParams, body: json(z.object({}).strict()) }, responses: { 200: response(Campaign), ...errors } }), async c => {
+    if (c.env.config.mailProvider === 'cloudflare') throw cloudflareTransactionalOnlyError();
+    return control(c, async (db, a, campaign) => {
     if (!campaignResumable(campaign)) throw new ApiError(409, 'CAMPAIGN_NOT_PAUSED', 'Only a paused campaign, or one that failed after releasing recipients, can be resumed.');
     if (campaign.state === 'paused' && campaign.quarantines >= 2 && QUARANTINE_CODES.includes(campaign.pauseReason?.code ?? ''))
       throw new ApiError(409, 'QUARANTINE_REVIEW_REQUIRED', 'This campaign was quarantined twice for list quality. An operator reviews it before it sends again: ask for a review from the dashboard.');
@@ -288,7 +292,8 @@ export function registerCampaigns(app: App) {
     await db.execute(queueCampaignStats(ref));
     await recordAudit(db, c, { action: 'campaign.resume', workspaceId: a.workspaceId, target: { type: 'campaign', id: campaign.id }, before: { state: campaign.state }, after: { state: next } });
     a.wakeJobs = Math.max(a.wakeJobs ?? 0, 1);
-  }));
+    });
+  });
   app.openapi(createRoute({ method: 'post', path: '/v1/campaigns/{id}/pacing', operationId: 'setCampaignPacing', description: 'Change the daily cap or automatic pause of a scheduled or sending campaign, for example to raise 50,000 to 100,000 per day. Takes effect on the next release.', tags: ['Campaigns'], security, request: { params: IdParams, body: json(z.object({ perDay: z.number().int().min(100).max(10000000).nullable().optional().describe('Release at most this many recipients per rolling 24-hour window. Omit to keep the current cap; null removes it. Delivery always also respects the SES 24-hour quota.'), autoPause: z.boolean().optional().describe('Omit to keep the current setting. Hosted shared sending always enforces automatic pause; false is rejected.'), rateShare: z.number().min(0.05).max(1).optional().describe('Omit to keep the current setting.') }).strict().openapi('CampaignPacingUpdate')) }, responses: { 200: response(Campaign), ...errors } }), async c => control(c, async (db, a, campaign) => {
     if (campaign.expanded >= campaign.total) throw new ApiError(409, 'CAMPAIGN_NOT_SENDING', 'This campaign has finished releasing recipients.');
     if (campaign.state === 'failed') throw new ApiError(409, 'CAMPAIGN_NOT_SENDING', 'Resume this campaign before changing its pacing.');
@@ -311,7 +316,9 @@ export function registerCampaigns(app: App) {
     if (!(await db.execute(unscheduleCampaign(ref))).rows.length) throw new ApiError(409, 'CAMPAIGN_NOT_SCHEDULED', 'This campaign started sending; pause or cancel it instead.');
     await db.execute(retireCampaignRun(ref, 'CAMPAIGN_UNSCHEDULED'));
   }, unreleasedSchedule));
-  app.openapi(createRoute({ method: 'post', path: '/v1/campaigns/{id}/reschedule', operationId: 'rescheduleCampaign', description: 'Move the send time of a scheduled campaign that has not started sending. The frozen audience and content stay as they are; unschedule it to edit them.', tags: ['Campaigns'], security, request: { params: IdParams, body: json(z.object({ scheduledAt: CampaignSchedule.shape.scheduledAt }).strict().openapi('CampaignRescheduleInput')) }, responses: { 200: response(Campaign), ...errors } }), async c => control(c, async (db, a, campaign) => {
+  app.openapi(createRoute({ method: 'post', path: '/v1/campaigns/{id}/reschedule', operationId: 'rescheduleCampaign', description: 'Move the send time of a scheduled campaign that has not started sending. The frozen audience and content stay as they are; unschedule it to edit them.', tags: ['Campaigns'], security, request: { params: IdParams, body: json(z.object({ scheduledAt: CampaignSchedule.shape.scheduledAt }).strict().openapi('CampaignRescheduleInput')) }, responses: { 200: response(Campaign), ...errors } }), async c => {
+    if (c.env.config.mailProvider === 'cloudflare') throw cloudflareTransactionalOnlyError();
+    return control(c, async (db, a, campaign) => {
     if (a.role === 'member') throw denied('PERMISSION_DENIED', 'Only workspace owners and admins can schedule campaigns.', { permission: 'sendEmail', level: 'on', person: 'admin' });
     await requiredNoticesAllowed(db, campaign.draft, a.workspaceId);
     const at = Date.parse(c.req.valid('json').scheduledAt);
@@ -322,5 +329,6 @@ export function registerCampaigns(app: App) {
     // (or to start sending at it) can no longer settle its deferral, so an earlier time is never missed. Only waiting
     // runs: a paused campaign has none, and resume queues one.
     if (campaign.state !== 'paused') { await db.execute(queueCampaignRun(ref, campaign.requestId ? { requestId: campaign.requestId } : {})); a.wakeJobs = Math.max(a.wakeJobs ?? 0, 1); }
-  }, unreleasedSchedule));
+    }, unreleasedSchedule);
+  });
 }

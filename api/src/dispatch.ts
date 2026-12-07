@@ -102,8 +102,8 @@ export async function dispatchPartitions(runtime: Runtime, recoverInterrupted = 
       SELECT 1 FROM sending_emails e WHERE e.workspace_id=c.workspace_id AND e.region=c.region AND e.status='queued' AND e.screened
       AND e.scheduled_at <= now() AND (e.lease_until IS NULL OR e.lease_until < now()))` : sql`
     SELECT DISTINCT e.region, (SELECT max(l.max_send_rate) FROM sending_region_limits l WHERE l.region = e.region AND l.max_send_rate > 0) AS "maxSendRate"
-    FROM sending_emails e JOIN ses_installation_settings s ON s.workspace_id=e.workspace_id
-    WHERE ${due} AND e.screened AND s.enabled_regions ? e.region`;
+    FROM sending_emails e LEFT JOIN ses_installation_settings s ON s.workspace_id=e.workspace_id
+    WHERE ${due} AND e.screened AND (${runtime.config.mailProvider === 'cloudflare'} OR s.enabled_regions ? e.region)`;
   if (!recoverInterrupted) return (await runtime.db.execute<Partition>(partitions)).rows;
   const {rows:[result]}=await runtime.db.execute<{n:number;interrupted:number;partitions:Partition[]}>(sql`${recovery} SELECT (SELECT count(*)::int FROM webhook_jobs) AS n,
     (SELECT count(*)::int FROM stale) AS interrupted, coalesce((SELECT jsonb_agg(to_jsonb(p)) FROM (${partitions}) p),'[]') AS partitions`);

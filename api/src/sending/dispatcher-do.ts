@@ -9,9 +9,9 @@ function initDeps() {
   return Promise.all([
     import('pg'), import('drizzle-orm/node-postgres'), import('drizzle-orm/sql'),
     import('../config.js'), import('../adapters/storage.js'), import('./quota.js'), import('./dispatcher.js'),
-    import('../core/errors.js'), import('../log.js'), import('../adapters/feedback-queue.js'), import('../operator/health/counters.js'),
-  ]).then(([{ Pool }, { drizzle }, { sql }, { loadConfig }, { r2Storage }, { initialGate, shardLeaseSize }, { runDispatcher, dispatchWakeKey }, { ApiError, logError, platformMessage }, { log, setLogContext }, { feedbackSink, workWake }, { countersDue, flushCounters }]) => ({
-    Pool, drizzle, sql, loadConfig, r2Storage, initialGate, runDispatcher, dispatchWakeKey,shardLeaseSize, ApiError, log, logError, platformMessage, setLogContext, feedbackSink, workWake, countersDue, flushCounters,
+    import('../core/errors.js'), import('../core/ses.js'), import('../log.js'), import('../adapters/feedback-queue.js'), import('../operator/health/counters.js'),
+  ]).then(([{ Pool }, { drizzle }, { sql }, { loadConfig }, { r2Storage }, { initialGate, shardLeaseSize }, { runDispatcher, dispatchWakeKey }, { ApiError, logError, platformMessage }, { emailBindingOf }, { log, setLogContext }, { feedbackSink, workWake }, { countersDue, flushCounters }]) => ({
+    Pool, drizzle, sql, loadConfig, r2Storage, initialGate, runDispatcher, dispatchWakeKey,shardLeaseSize, ApiError, log, logError, platformMessage, emailBindingOf, setLogContext, feedbackSink, workWake, countersDue, flushCounters,
   }));
 }
 let depsPromise: ReturnType<typeof initDeps> | undefined;
@@ -224,14 +224,14 @@ export class DispatcherShard extends DurableObject<Env> {
   }
 
   private async runtime(): Promise<Runtime> {
-    const { Pool, drizzle, loadConfig, r2Storage, feedbackSink, workWake } = await loadDeps();
+    const { Pool, drizzle, loadConfig, r2Storage, emailBindingOf, feedbackSink, workWake } = await loadDeps();
     const config = loadConfig({ ...this.env });
     // A small persistent pool: claims are sequential per lane and provider calls do not hold connections.
     if (!this.pool) {
       this.pool = new Pool({ connectionString: this.env.HYPERDRIVE.connectionString, connectionTimeoutMillis: 10000, max: 2, idleTimeoutMillis: 30000 });
       this.pool.on('error', () => { /* Idle client errors surface on the next query; the run loop then recreates the pool. */ });
     }
-    return { db: drizzle(this.pool), storage: r2Storage(this.env.ATTACHMENTS), config, feedback: feedbackSink(this.env.FEEDBACK_QUEUE, config.authSecret, this.env.FEEDBACK_PRIORITY_QUEUE), wake: (count,kind)=>workWake(kind==='webhook' && this.env.WEBHOOK_QUEUE ? this.env.WEBHOOK_QUEUE : this.env.WAKE_QUEUE,6)(count) };
+    return { db: drizzle(this.pool), cloudflareEmail: emailBindingOf(this.env), storage: r2Storage(this.env.ATTACHMENTS), config, feedback: feedbackSink(this.env.FEEDBACK_QUEUE, config.authSecret, this.env.FEEDBACK_PRIORITY_QUEUE), wake: (count,kind)=>workWake(kind==='webhook' && this.env.WEBHOOK_QUEUE ? this.env.WEBHOOK_QUEUE : this.env.WAKE_QUEUE,6)(count) };
   }
 
   // One short-lived connection, bounded by flushCounters' own timeouts. It never throws or rejects, whatever is missing.

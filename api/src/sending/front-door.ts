@@ -6,7 +6,8 @@ import { rowId, timedStep } from '../core/http.js';
 import type { Runtime, DbExecutor, Actor, Ctx, ServerTimings } from '../core/types.js';
 import { actorMailAccess, actor } from '../core/access.js';
 import { ApiError, ModuleLoadError } from '../core/errors.js';
-import { isSimulatedSes, getSes } from '../core/ses.js';
+import { assertCloudflareConfigured, isCloudflareMail, isSimulatedSes, getSes } from '../core/ses.js';
+import { cloudflareTransactionalOnlyError, hasCloudflareBulkEvidence } from '../adapters/cloudflare-email.js';
 import { log } from '../log.js';
 import { countScreened } from '../core/states.js';
 import { productName } from '../brand.js';
@@ -104,6 +105,7 @@ export async function prepare(request: SendRequest, rows: AttachmentFacts[] | nu
 }
 /** Renders a stored SES template into the snapshot's raw MIME, in the region and connection admission resolved. */
 async function renderTemplate(runtime: Runtime, snapshot: EmailSnapshot, template: NonNullable<SendRequest['template']>, connection: ReadyConnection | null) {
+  if (runtime.config.mailProvider === 'cloudflare') throw new ApiError(422, 'CLOUDFLARE_TEMPLATE_UNSUPPORTED', 'Cloudflare Email Sending supports explicit content, not AWS-stored SES templates.', 'template');
   if (runtime.config.multiTenant && connection?.kind !== 'byo') throw new ApiError(422, 'SHARED_STORED_TEMPLATE_UNSUPPORTED', 'AWS-stored templates require a bring-your-own AWS connection. Use explicit content on shared sending.', 'template');
   // Preserve native SES semantics in both HTML and plaintext; callers own context-specific escaping.
   const templateData = JSON.stringify(template.data);
@@ -581,6 +583,15 @@ async function renderTemplates(runtime: Runtime, a: Actor, out: Outgoing[], batc
  *  `postalAddress` (a flow's version's, flows/runner.ts): the address in the footer of its marketing mail instead of the workspace's current one. */
 export async function admitEmails(call: SendCall, a: Actor, input: SendRequest | { emails: SendRequest[] }, scheduledAt?: string, sealed = false, platformTestTo?: string, options: { postalAddress?: string } = {}) {
   const batch = 'emails' in input, mails = (batch ? input.emails : [input]).map(normalizeSender);
+  if (call.runtime.config.mailProvider === 'cloudflare') {
+    if (isCloudflareMail(call.runtime)) assertCloudflareConfigured(call.runtime);
+    const mktIdx = mails.findIndex(m => m.kind === 'marketing');
+    if (mktIdx >= 0) throw cloudflareTransactionalOnlyError(batch ? `emails.${mktIdx}.kind` : 'kind');
+    const unsubIdx = mails.findIndex(m => Boolean(m.unsubscribe));
+    if (unsubIdx >= 0) throw cloudflareTransactionalOnlyError(batch ? `emails.${unsubIdx}.unsubscribe` : 'unsubscribe');
+    const bulkIdx = bulkFlags(mails).findIndex((flagged, idx) => flagged || hasCloudflareBulkEvidence(mails[idx]!));
+    if (bulkIdx >= 0) throw cloudflareTransactionalOnlyError(batch ? `emails.${bulkIdx}` : undefined);
+  }
   await assertBuiltinStillSends(call.runtime, call.db ?? call.runtime.db, a.workspaceId, mails.map(m => m.from), batch);
   assertBuiltinInput(call.runtime.config, mails.map(m => ({ ...m, scheduledAt })), batch);
   await assertBuiltinRecipients(call.runtime, call.db ?? call.runtime.db, a.workspaceId, mails.map(m => ({ from: m.from, recipients: [...(Array.isArray(m.to) ? m.to : [m.to]), ...m.cc, ...m.bcc] })), batch);
@@ -626,6 +637,10 @@ async function relayedMessage(runtime: Runtime, input: RelayedMessage) {
   const parsed = ProtocolSendInput.safeParse({ ...fields, to: [...input.to, ...input.cc, ...input.bcc], cc: [], bcc: [] });
   if (!parsed.success) throw new ApiError(422, 'VALIDATION_FAILED', parsed.error.issues[0]?.message ?? 'Message fields are invalid.', parsed.error.issues.map(issue => issue.path.join('.')).filter(Boolean).join(', '));
   const out = await directMessages(runtime, [parsed.data], false), message = out[0]!;
+  if (runtime.config.mailProvider === 'cloudflare') {
+    if (isCloudflareMail(runtime)) assertCloudflareConfigured(runtime);
+    if (message.marketing) throw cloudflareTransactionalOnlyError();
+  }
   if (message.invalid) throw message.invalid;
   if (mime) passThrough(message.snapshot, mime, message.marketing);
   Object.assign(message.snapshot, { to: input.to, cc: input.cc, bcc: input.bcc, mailApp: true });
@@ -672,6 +687,8 @@ export async function tryAtomicKeyAdmission(c:Ctx,credentialCtes:(charge?:SQL)=>
   const input=parsed.data,mails='emails' in input?input.emails:[input];
   // Fall through to the authenticated handler whenever front-door content screening may run (keeps JevF outside DB locks).
   if (mayScreenAtAccept(c.env, mails)) return;
+  // Route Cloudflare Email sends through admitEmails so transactional-only and bulk checks stay out of SES fast-path SQL.
+  if (c.env.config.mailProvider === 'cloudflare') return;
   // A send that names a sender is resolved by its handler (senders/gate.ts sendThrough).
   if(input.senderId!==undefined||('replyAddressId' in input && input.replyAddressId)||('replyMailboxId' in input && input.replyMailboxId)||('scheduledAt' in input && input.scheduledAt)||mails.some(m=>m.template || m.kind==='marketing' || isBuiltinHost(c.env.config,m.from.split('@')[1]!) || m.attachments.some(a=>a.includes('\0')) || m.headers?.some(h=>h.name.toLowerCase()==='in-reply-to')))return;
   const key=c.req.header('Idempotency-Key');if(key!==undefined && !validIdempotencyKey(key))return;
@@ -711,6 +728,12 @@ export async function queueMailboxEmail(runtime: Runtime, db: DbExecutor, held: 
   // tracked sends and SMTP submissions all arrive here): bulk mail is charged and held as marketing.
   const [isBulk] = bulkFlags([{ kind: 'transactional', to: request.to, cc: request.cc, bcc: request.bcc, subject: request.subject, html: request.html, text: request.text,
     headers: [...(parsed.data.headers ?? []), ...request.headers.map(h => ({ name: h.Name, value: h.Value }))] }]);
+  if (runtime.config.mailProvider === 'cloudflare') {
+    if (isCloudflareMail(runtime)) assertCloudflareConfigured(runtime);
+    if (isBulk || hasCloudflareBulkEvidence({ to: request.to, cc: request.cc, bcc: request.bcc, headers: [...(parsed.data.headers ?? []), ...request.headers] })) {
+      throw cloudflareTransactionalOnlyError();
+    }
+  }
   const snapshot = await prepare(parsed.data, null);
   if (request.mime) passThrough(snapshot, request.mime, !!isBulk);
   const cfg = runtime.config, oversize = cfg.screen && !isSimulatedSes(runtime) && cfg.hostedScreen ? await screenRefusal(runtime, snapshot) : undefined;

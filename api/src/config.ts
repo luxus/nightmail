@@ -218,6 +218,10 @@ const values = z.object({
   // linked: campaign mail shows its inline pictures from PUBLIC_URL/i/… (src/sending/linked-images.ts); embedded: each message
   // carries them. Unset, linked when PUBLIC_URL is HTTPS (recipients must reach it, as they do its unsubscribe links).
   CAMPAIGN_IMAGES: optional(z.enum(['linked', 'embedded'])),
+  MAIL_PROVIDER: z.preprocess(v => v === '' ? undefined : v, z.enum(['ses', 'cloudflare']).default('ses')),
+  CLOUDFLARE_ACCOUNT_ID: optional(z.string().trim().toLowerCase().regex(/^[0-9a-f]{32}$/)),
+  CLOUDFLARE_EMAIL_API_TOKEN: optional(z.string().trim().min(10).max(500)),
+  CLOUDFLARE_INBOUND_SECRET: optional(z.string().min(32).max(512)),
   SES_FEEDBACK_URL: optional(z.string().url().max(2048)),
   DEFAULT_SES_REGION: z.string().regex(/^[a-z]{2}(?:-[a-z]+)+-\d$/).default('us-east-1'),
   ENABLE_LIVE_SES: z.enum(['true', 'false']).default('false'),
@@ -414,6 +418,12 @@ export function loadConfig(input: Record<string, unknown>, devWorker = isDevWork
   const logSettings = [v.CF_OBSERVABILITY_TOKEN, v.CF_OBSERVABILITY_ACCOUNT_ID, v.CF_OBSERVABILITY_SCRIPT];
   if (logSettings.some(Boolean) && !logSettings.every(Boolean)) disabled('supportLogs');
   if (Boolean(v.ACCOUNT_CLIENT_ID) !== Boolean(v.ACCOUNT_CLIENT_PRIVATE_KEY)) throw new ApiError(503,'CONFIG_INVALID','Set both ACCOUNT_CLIENT_ID and ACCOUNT_CLIENT_PRIVATE_KEY.');
+  if (v.MULTI_TENANT === 'true' && v.MAIL_PROVIDER === 'cloudflare') {
+    throw new ApiError(503, 'CONFIG_INVALID', 'MAIL_PROVIDER=cloudflare is supported for self-hosted (MULTI_TENANT=false) installations only.');
+  }
+  if (Boolean(v.CLOUDFLARE_ACCOUNT_ID) !== Boolean(v.CLOUDFLARE_EMAIL_API_TOKEN)) {
+    throw new ApiError(503, 'CONFIG_INVALID', 'Set both CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_EMAIL_API_TOKEN.');
+  }
   // Hosted sign-in and MCP accept only the account service's own methods (METHOD_ACR). A missing, empty or misspelled
   // value must stop the installation instead of silently accepting every authentication method.
   const requiredAcr = v.ACCOUNT_REQUIRED_ACR ? [...new Set(v.ACCOUNT_REQUIRED_ACR.split(' '))] : undefined;
@@ -549,9 +559,13 @@ export function loadConfig(input: Record<string, unknown>, devWorker = isDevWork
     accountClient: v.ACCOUNT_CLIENT_ID && v.ACCOUNT_CLIENT_PRIVATE_KEY ? { id:v.ACCOUNT_CLIENT_ID, privateKey:v.ACCOUNT_CLIENT_PRIVATE_KEY, algorithm:v.ACCOUNT_ID_TOKEN_ALG } : undefined,
     encryptionKey: deriveEncryptionKey(v.NIGHTMAIL_ROOT_SECRET),
     previousEncryptionKey: v.PREVIOUS_NIGHTMAIL_ROOT_SECRET ? deriveEncryptionKey(v.PREVIOUS_NIGHTMAIL_ROOT_SECRET) : v.ENCRYPTION_KEY,
+    mailProvider: v.MAIL_PROVIDER,
+    ...(v.MULTI_TENANT !== 'true' && v.MAIL_PROVIDER === 'cloudflare' && (v.CLOUDFLARE_ACCOUNT_ID || v.CLOUDFLARE_EMAIL_API_TOKEN || v.CLOUDFLARE_INBOUND_SECRET)
+      ? { cloudflare: { accountId: v.CLOUDFLARE_ACCOUNT_ID, apiToken: v.CLOUDFLARE_EMAIL_API_TOKEN, inboundSecret: v.CLOUDFLARE_INBOUND_SECRET } }
+      : {}),
     publicUrl: url.origin, linkHost, linkHosts, linkWarmup: v.NIGHTMAIL_LINK_WARMUP, linkedImages: (v.CAMPAIGN_IMAGES ?? (url.protocol === 'https:' ? 'linked' : 'embedded')) === 'linked', sesFeedbackUrl: v.SES_FEEDBACK_URL, regions, liveEnabled: v.ENABLE_LIVE_SES === 'true',
     simulatedSes: { latencyMs: v.SIMULATED_SES_LATENCY_MS, maxSendRate: v.SIMULATED_SES_RATE, deliveryDelayMs: v.SIMULATED_SES_DELIVERY_DELAY_MS },
-    dispatch: { rateFactor: v.DISPATCH_RATE_FACTOR, txReservePercent: 15, targetRate: v.DISPATCH_TARGET_RATE, dailyHeadroomPercent: v.DISPATCH_DAILY_HEADROOM_PERCENT, customerSharePercent: v.HOSTED_CUSTOMER_SHARE_PERCENT, bulk: v.DISPATCH_BULK_SEND === 'on' },
+    dispatch: { rateFactor: v.DISPATCH_RATE_FACTOR, txReservePercent: 15, targetRate: v.DISPATCH_TARGET_RATE, dailyHeadroomPercent: v.DISPATCH_DAILY_HEADROOM_PERCENT, customerSharePercent: v.HOSTED_CUSTOMER_SHARE_PERCENT, bulk: v.MAIL_PROVIDER !== 'cloudflare' && v.DISPATCH_BULK_SEND === 'on' },
     aws,
     // Resource names and trusted feedback bindings are hydrated from persisted setup state.
     snsTopicArns: [], inboundTopicArns: [],

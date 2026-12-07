@@ -12,6 +12,7 @@ import { derivedReadiness, dnsUnavailable, followMxJob, hostedDomain, receivingR
 import { establishedHost, inspectReceivingHost, type ReceivingIssue } from './host.js';
 import { claimProjection, hostEnabled, hostGraceStart, hostRemoved as removed, hostRoutes, replacedReceivingHost } from '../../core/states.js';
 import { productName } from '../../brand.js';
+import { checkCloudflareMx, expectedCloudflareMx, isSelfHostedCloudflare } from '../cloudflare.js';
 
 // A domain receives on a set of hosts: its root and any of its subdomains, at once, each added and removed on its own.
 // A host is one mailbox_domains row of the domain: the row the domain always had (its own row, no parent_id) or a row
@@ -43,14 +44,14 @@ export function hostName(name: string, domain: string) {
 
 type ClaimFacts = Pick<HostedDomain, 'receiving_state' | 'receiving_host' | 'receiving_lost_since' | 'identity' | 'mx_host'> & Partial<Pick<HostedDomain, 'receiving_setup'>>;
 /** One host as the API shows it. Hosted, `claim` keeps the domain's own row's issue and the primary host's MX grace, as every Worker writes them. */
-export function hostView(row: Row, addressCount: number, claim?: ClaimFacts | null) {
+export function hostView(row: Row, addressCount: number, claim?: ClaimFacts | null, cloudflare = false) {
   const host = row.receivingHost ?? row.name, own = row.parentId === null;
   const issue: ReceivingIssue | null = removed(row.status) ? null : own && claim ? (claim.identity?.issue?.host === host ? claim.identity.issue : null) : row.issue;
   const lost = row.status === 'active' && !!(claim ? hostGraceStart(claim, { host, lost_since: row.lostSince }) : row.lostSince);
   // Hosted, the domain's own host is pending while the setup enableInboundDomain asked for runs, and failed if it gave up.
   const failed = row.status === 'failed' || (own && row.status === 'waiting_for_mx' && claim?.receiving_setup?.status === 'failed');
   const status: HostStatusView = removed(row.status) ? 'removed' : failed ? 'failed' : row.status !== 'active' ? 'pending' : lost ? 'lost' : row.mx?.state === 'mixed' ? 'mixed' : 'active';
-  return { id: row.id, domainId: row.domainId, name: host, status, catchAll: row.catchAll, dns: [expectedMx(host, row.region, claim?.mx_host ?? null)], mx: row.mx ?? null, issue, addressCount, metadata: row.metadata,
+  return { id: row.id, domainId: row.domainId, name: host, status, catchAll: row.catchAll, dns: [cloudflare ? expectedCloudflareMx(host) : expectedMx(host, row.region, claim?.mx_host ?? null)], mx: row.mx ?? null, issue, addressCount, metadata: row.metadata,
     createdAt: new Date(row.createdAt).toISOString(), updatedAt: new Date(row.updatedAt).toISOString() };
 }
 export type HostView = ReturnType<typeof hostView>;
@@ -67,13 +68,13 @@ export async function hostRows(db: DbExecutor, workspaceId: string, domainId: st
   const query = db.select().from(mailboxDomains).where(and(eq(mailboxDomains.workspaceId, workspaceId), sql`(${mailboxDomains.domainId}=${domainId} OR ${mailboxDomains.parentId} IN (SELECT o.id FROM mailbox_domains o WHERE o.workspace_id=${workspaceId} AND o.domain_id=${domainId} AND o.parent_id IS NULL))`)).orderBy(sql`${mailboxDomains.parentId} IS NOT NULL`, asc(mailboxDomains.createdAt), asc(mailboxDomains.id));
   return lock ? query.for('update') : query;
 }
-async function views(db: DbExecutor, rows: Row[], claim?: ClaimFacts | null) {
+async function views(db: DbExecutor, rows: Row[], claim?: ClaimFacts | null, cloudflare = false) {
   const counts = rows.length ? await db.select({ domainId: mailboxes.domainId, count: sql<number>`count(*)::int` }).from(mailboxes).where(inArray(mailboxes.domainId, rows.map(row => row.id))).groupBy(mailboxes.domainId) : [];
-  return rows.map(row => hostView(row, counts.find(item => item.domainId === row.id)?.count ?? 0, claim));
+  return rows.map(row => hostView(row, counts.find(item => item.domainId === row.id)?.count ?? 0, claim, cloudflare));
 }
 export async function listHosts(c: Ctx, domain: Pick<Domain, 'id' | 'workspaceId'>, only?: string) {
   const claim = c.env.config.multiTenant ? await hostedDomain(c.env.db, domain.workspaceId, domain.id) : null;
-  return views(c.env.db, (await hostRows(c.env.db, domain.workspaceId, domain.id)).filter(row => !only || row.id === only), claim);
+  return views(c.env.db, (await hostRows(c.env.db, domain.workspaceId, domain.id)).filter(row => !only || row.id === only), claim, isSelfHostedCloudflare(c.env));
 }
 
 const saveProjection = (db: DbExecutor, claim: HostedDomain, wid: string, rows: Row[]) => {
@@ -233,8 +234,9 @@ async function addSelfHosted(c: Ctx, wid: string, domain: Domain, input: AddInpu
   const host = hostName(input.name, domain.name);
   const [own] = (await hostRows(c.env.db, wid, domain.id)).filter(r => r.parentId === null);
   if (!own || !hostEnabled(own.status)) throw new ApiError(409, 'MAILBOX_DOMAIN_NOT_ENABLED', `Enable receiving for ${domain.name} before adding hosts.`);
-  if (host === domain.name) return { view: (await views(c.env.db, [own]))[0]!, created: false };
-  const mx = await checkMx(host, own.region, null);
+  const cfMail = isSelfHostedCloudflare(c.env);
+  if (host === domain.name) return { view: (await views(c.env.db, [own], null, cfMail))[0]!, created: false };
+  const mx = cfMail ? await checkCloudflareMx(host) : await checkMx(host, own.region, null);
   const result = await c.env.db.transaction(async tx => {
     // One lock per domain row keeps accept_subdomains consistent with its active hosts.
     const [fresh] = await tx.select({ status: mailboxDomains.status, acceptSubdomains: mailboxDomains.acceptSubdomains }).from(mailboxDomains).where(and(eq(mailboxDomains.id, own.id), eq(mailboxDomains.domainId, domain.id))).for('no key update');
@@ -248,12 +250,12 @@ async function addSelfHosted(c: Ctx, wid: string, domain: Domain, input: AddInpu
       : await tx.insert(mailboxDomains).values({ id: id('mdom'), workspaceId: wid, domainId: own.domainId, parentId: own.id, name: host, region: own.region, ...values, createdAt: addedAt }).returning();
     if (!fresh.acceptSubdomains) {
       await tx.update(mailboxDomains).set({ acceptSubdomains: true, updatedAt: now }).where(eq(mailboxDomains.id, own.id));
-      await queueReconcile(tx, wid, own.region);
+      if (!cfMail) await queueReconcile(tx, wid, own.region);
     }
     await recordAudit(tx, c, { action: 'inbound_host.create', workspaceId: wid, target: { type: 'inbound_host', id: saved!.id }, after: { domainId: domain.id, name: host, catchAll: saved!.catchAll, restored: !!existing } });
     return { row: saved!, created: true };
   });
-  return { view: (await views(c.env.db, [result.row]))[0]!, created: result.created };
+  return { view: (await views(c.env.db, [result.row], null, cfMail))[0]!, created: result.created };
 }
 
 export async function addHost(c: Ctx, domain: Domain, input: AddInput) {
@@ -319,7 +321,8 @@ export async function removeHost(c: Ctx, domain: Domain, hostId: string) {
     if (!row) throw new ApiError(404, 'NOT_FOUND', 'Receiving host was not found.');
     if (removed(row.status)) return row;
     const own = row.parentId === null, now = new Date().toISOString();
-    const status = !c.env.config.multiTenant && own && row.status !== 'failed' ? 'disabling' as const : 'disabled' as const;
+    const cfMail = isSelfHostedCloudflare(c.env);
+    const status = !c.env.config.multiTenant && !cfMail && own && row.status !== 'failed' ? 'disabling' as const : 'disabled' as const;
     // Its last MX check goes with it: a removed host isn't checked again, so a kept report (active, as of when it was
     // removed) would contradict its state on every read. Adding it back checks it afresh.
     const [saved] = await db.update(mailboxDomains).set({ status, mx: null, checkedAt: null, lostSince: null, issue: null, enabledAt: null, updatedAt: now }).where(eq(mailboxDomains.id, row.id)).returning() as [Row];
@@ -331,7 +334,7 @@ export async function removeHost(c: Ctx, domain: Domain, hostId: string) {
     await recordAudit(db, c, { action: 'inbound_host.delete', workspaceId: wid, target: { type: 'inbound_host', id: row.id }, before: { domainId: domain.id, name: row.receivingHost ?? row.name, status: row.status } });
     return saved;
   });
-  return (await views(c.env.db, [result], c.env.config.multiTenant ? await hostedDomain(c.env.db, wid, domain.id) : null))[0]!;
+  return (await views(c.env.db, [result], c.env.config.multiTenant ? await hostedDomain(c.env.db, wid, domain.id) : null, isSelfHostedCloudflare(c.env)))[0]!;
 }
 
 export async function updateHost(c: Ctx, domain: Domain, hostId: string, input: { catchAll?: CatchAll; metadata?: Record<string, unknown> }) {
@@ -343,5 +346,5 @@ export async function updateHost(c: Ctx, domain: Domain, hostId: string, input: 
     await recordAudit(db, c, { action: 'inbound_host.update', workspaceId: wid, target: { type: 'inbound_host', id: row.id }, details: { fields: Object.keys(input) }, before: { catchAll: row.catchAll }, after: { name: row.receivingHost ?? row.name, catchAll: input.catchAll } });
     return updated!;
   });
-  return (await views(c.env.db, [saved], c.env.config.multiTenant ? await hostedDomain(c.env.db, wid, domain.id) : null))[0]!;
+  return (await views(c.env.db, [saved], c.env.config.multiTenant ? await hostedDomain(c.env.db, wid, domain.id) : null, isSelfHostedCloudflare(c.env)))[0]!;
 }

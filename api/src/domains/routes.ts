@@ -28,6 +28,7 @@ import { withLinkRecords, checkLinkHost, forgetLinkHost } from './link-domains.j
 import { type DomainRef, sesCall, readiness, domainLinkRecords, account, DomainPage, domainPage, domainReader, domainSchema, allowedDomain, type Readiness, noDnsIssue, loadOperationsSesv2, derivedReadiness, recoverIdentity, identityQuotaAlert, releaseClaim, sesFacts, recheckJob, hostedDomain, ownsIdentity, unavailableDomain, dnsUnavailable, hostedDomainSelect, verifyHostedDomain, deleteClaimIdentity, identityJournalEntry, hostedRefusal, sesContext, type SesCallContext } from './hosted.js';
 import { expectedMx } from '../mailbox/dns.js';
 import { workspaceActor, scoped } from '../webhooks/crypto.js';
+import { cloudflareDomainReadiness, isSelfHostedCloudflare } from './cloudflare.js';
 
 const RegionalAccepted = z.object({ operationId: z.string(), regions: z.array(z.string()) });
 const accountSchema = z.object({ region: z.string(), productionAccess: z.boolean(), sendingEnabled: z.boolean(), enforcementStatus: z.string(), quota: z.object({ max24HourSend: z.number(), maxSendRate: z.number(), sentLast24Hours: z.number() }) }).openapi('SesAccount');
@@ -40,7 +41,8 @@ const requiredNoticesOf = (workspaceId: string) => sql<boolean>`coalesce((SELECT
 const regionQuery = z.object({ region: z.string().optional() }).openapi('RegionQuery');
 /** The built-in domain (builtin-domain.ts) is the workspace's for good: no DNS, MAIL FROM or receiving host of its own to change. */
 const builtinDomainFixed = () => new ApiError(409, 'BUILTIN_DOMAIN', `This is the workspace\u2019s built-in domain. ${productName} manages it, so it can\u2019t be deleted or changed; add a domain of your own instead.`);
-async function domainReadiness(runtime: Runtime, row: DomainRef, identity?: GetEmailIdentityCommandOutput, mode:'create'|'read'|'verify'='read') {
+async function domainReadiness(runtime: Runtime, row: DomainRef, identity?: GetEmailIdentityCommandOutput, mode:'create'|'read'|'verify'='read', workspaceId = runtime.config.workspaceId) {
+  if (isSelfHostedCloudflare(runtime)) return cloudflareDomainReadiness(runtime, workspaceId, row, mode);
   const [stored]=await runtime.db.select({mx:mailboxDomains.mx,status:mailboxDomains.status}).from(mailboxDomains).where(and(eq(mailboxDomains.domainId,row.id),isNull(mailboxDomains.parentId)));
   identity??=await sesCall(async ({ GetEmailIdentityCommand }) => (await getSes(runtime,row.region)).send(new GetEmailIdentityCommand({ EmailIdentity:row.name })),{region:row.region});
   const report=readiness(row,null,identity,undefined,stored?.mx,undefined,mode==='create' ? null : await localDmarc(row.name,identity.MailFromAttributes?.MailFromDomain,mode==='verify'));
@@ -138,24 +140,27 @@ export function registerDomainsAndSettings(app: App) {
       await c.env.db.execute(claim.fresh ? saved : sql`WITH recovered AS (${saved}) ${recheckJob(a.workspaceId,sql`SELECT id,token FROM recovered`,'supersede')}`);
       return created(derivedReadiness({...row,...claim.claim,identity:facts,token:claim.token,connection:claim.connection}),claim.token);
     }
-    assertSesConfigured(c.env);
-    const body = { name: input.name, region: input.region ?? c.env.config.regions[0]! };
-    const client = await getSes(c.env, body.region); let identity: GetEmailIdentityCommandOutput | undefined;
-    try { identity = await sesCall(({ GetEmailIdentityCommand }) => client.send(new GetEmailIdentityCommand({ EmailIdentity: body.name })), { region: body.region }); }
-    catch (error) {
-      if (!(error instanceof ApiError) || error.code !== 'SES_IDENTITY_NOT_FOUND') throw error;
-    }
-    if (!identity) {
-      try { await sesCall(({ CreateEmailIdentityCommand }) => client.send(new CreateEmailIdentityCommand({ EmailIdentity: body.name, DkimSigningAttributes: { NextSigningKeyLength: 'RSA_2048_BIT' } })), { region: body.region }); }
-      catch (createError) { if (!(createError instanceof ApiError) || createError.code !== 'SES_IDENTITY_EXISTS') throw createError; }
-      await new Promise(resolve => setTimeout(resolve, 1000));
+    const body = { name: input.name, region: region(c.env, input.region ?? c.env.config.regions[0]!) };
+    let identity: GetEmailIdentityCommandOutput | undefined;
+    if (!isSelfHostedCloudflare(c.env)) {
+      assertSesConfigured(c.env);
+      const client = await getSes(c.env, body.region);
+      try { identity = await sesCall(({ GetEmailIdentityCommand }) => client.send(new GetEmailIdentityCommand({ EmailIdentity: body.name })), { region: body.region }); }
+      catch (error) {
+        if (!(error instanceof ApiError) || error.code !== 'SES_IDENTITY_NOT_FOUND') throw error;
+      }
+      if (!identity) {
+        try { await sesCall(({ CreateEmailIdentityCommand }) => client.send(new CreateEmailIdentityCommand({ EmailIdentity: body.name, DkimSigningAttributes: { NextSigningKeyLength: 'RSA_2048_BIT' } })), { region: body.region }); }
+        catch (createError) { if (!(createError instanceof ApiError) || createError.code !== 'SES_IDENTITY_EXISTS') throw createError; }
+        await new Promise(resolve => setTimeout(resolve, 1000));
+      }
     }
     const { rows: [row] } = await c.env.db.execute<DomainRef>(sql`WITH saved AS (INSERT INTO operation_domains(id,workspace_id,name,region)
       VALUES (${id('dom')},${a.workspaceId},${body.name},${body.region}) ON CONFLICT ON CONSTRAINT operation_domain_scope
       DO UPDATE SET updated_at=now() RETURNING id,name,region,xmax=0 AS created),
       audit AS (${auditInsert(auditContext(c),{action:'domain.create',workspaceId:a.workspaceId,target:{type:'domain',id:sql`saved.id`},after:body},{from:sql`saved`,where:sql`saved.created`})})
       SELECT id,name,region FROM saved`);
-    return created(await domainReadiness(c.env, row!, identity,'create'));
+    return created(await domainReadiness(c.env, row!, identity, 'create', a.workspaceId));
   });
   // Sets (mailFromDomain) or removes (null) a domain's custom MAIL FROM. Removing it calls SES without a MailFromDomain, which
   // returns the identity to the default amazonses.com MAIL FROM, and drops its MX and SPF records and SPF alignment. Removing
@@ -191,6 +196,9 @@ export function registerDomainsAndSettings(app: App) {
         await recordAudit(db,c,mailFromAudit);
         return derivedReadiness({...current,identity:facts});
       }).catch(e=>{throw hostedRefusal(e,hostedPool,'mailFrom');}); a.wakeJobs=1; return report;
+    }
+    if (isSelfHostedCloudflare(c.env)) {
+      throw new ApiError(409, 'CLOUDFLARE_MAIL_FROM_MANAGED', `Cloudflare Email Sending manages the cf-bounce.${row.name} return-path subdomain automatically.`, 'mailFromDomain');
     }
     const client = await getSes(c.env, row.region);
     if (!mailFromDomain) {
@@ -334,7 +342,7 @@ export function registerDomainsAndSettings(app: App) {
       return c.json(derivedReadiness(row,c.env.config),200);
     }
     const [row] = await c.env.db.select().from(domains).where(and(scoped(domains, a), eq(domains.id, c.req.valid('param').id))); if (!row) return notFound('Domain'); allowedDomain(a, row.name);
-    const report = await domainReadiness(c.env,row,undefined,verifyRoute?'verify':'read');
+    const report = await domainReadiness(c.env,row,undefined,verifyRoute?'verify':'read',a.workspaceId);
     return c.json(verifyRoute ? await checked(report) : report, 200);
   });
   app.openapi(createRoute({method:'delete',path:'/v1/domains/{id}',operationId:'deleteDomain',tags:['Domains'],security,description:'MX only. Delete this claim’s tagged SES identity and release the domain. Does not remove DNS records.',request:{params:IdParams},responses:{200:response(z.object({deleted:z.literal(true)})),...errors}}),async c=>{
