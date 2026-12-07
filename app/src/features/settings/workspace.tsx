@@ -5,7 +5,7 @@ import { postalAddressError } from '../../components/PostalAddress'
 import { useApiMutation, useApiQuery, useRegion, useSession, useWorkspaceAccess } from '../../data/context'
 import { invalidate } from '../../data/invalidation'
 import type { Workspace } from '../../data/types'
-import { SesSendingSkeleton, WorkspaceFormSkeleton } from './skeletons'
+import { CloudflareEmailSkeleton, SesSendingSkeleton, WorkspaceFormSkeleton } from './skeletons'
 import { RegionSetup } from './region-setup'
 import { HostedSettings } from './hosted'
 import { useWebhooks, WebhooksSection } from './webhooks'
@@ -67,7 +67,7 @@ function SelfHostedSettings() {
   const {regionId} = useRegion()
   return <div className="stack settings-ses settings-page">
     <PageHeader title="Settings" />
-    {!access.multiTenant && workspace.isPending ? <>{!access.cloudflareMail && <SesSendingSkeleton regionId={regionId} />}<WorkspaceFormSkeleton /></> : <>
+    {!access.multiTenant && workspace.isPending ? <>{access.cloudflareMail ? <CloudflareEmailSkeleton /> : <SesSendingSkeleton regionId={regionId} />}<WorkspaceFormSkeleton /></> : <>
       {access.canAdminister && (access.cloudflareMail ? <CloudflareEmailSection /> : <RegionSetup />)}
       {access.canAdminister && <WebhooksSection />}
       {workspace.error ? <section id="workspace" className={`section stack settings-group${access.canAdminister ? ' settings-rule' : ''}`}><SectionHeader title="Workspace" /><ErrorState error={workspace.error} onRetry={() => void workspace.refetch()} /></section> : workspace.data && <WorkspaceForm key={workspace.data.id} workspace={workspace.data} ruled={access.canAdminister} />}

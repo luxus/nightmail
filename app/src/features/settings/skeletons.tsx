@@ -130,6 +130,18 @@ export function SesSendingSkeleton({ regionId }: { regionId: string }) {
   </LoadingRegion>
 }
 
+export function CloudflareEmailSkeleton() {
+  return <LoadingRegion label="Loading Cloudflare Email" className="settings-loading-body">
+    <section id="sending" className="section stack settings-group">
+      <SectionHeader title="Cloudflare Email" actions={<ControlSkeleton width={132} />} />
+      <dl className="settings-facts">
+        {['Provider', 'Outbound', 'Inbound'].map(name => <div key={name}><dt>{name}</dt><dd><SkeletonText width={180} /></dd></div>)}
+      </dl>
+      <SkeletonText width="82%" />
+    </section>
+  </LoadingRegion>
+}
+
 // Members and invitations as they will be, so the section holds its place while the two lists load.
 export function TeamSkeleton() {
   return <LoadingRegion label="Loading members" className="settings-loading-body">
