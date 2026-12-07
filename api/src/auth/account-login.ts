@@ -8,7 +8,7 @@ import type { AccountRequestMetrics, Actor, Ctx, DbExecutor, Runtime } from '../
 import { setCookie } from 'hono/cookie';
 import { onboardNewUser, pendingInvitation } from './workspaces.js';
 import { acceptedMethods, githubVerifiedAddress, isStaffSignIn, provenMailbox, PROVIDER_IDENTITY_CLAIM, providerIdentity, type ProviderIdentity } from './account-policy.js';
-import { cloudflareAccessActor, cloudflareAccessUser, resolveCloudflareAccessIdentity } from './cloudflare-access.js';
+import { cloudflareAccessActor, cloudflareAccessUser, hasCloudflareAccessToken, resolveCloudflareAccessIdentity } from './cloudflare-access.js';
 import { AUTH_STATE_SECONDS, SIGN_IN_SECONDS } from './state.js';
 import { clientIpHeader, productName, requestHeader } from '../brand.js';
 import { METHOD_ACR } from '../config.js';
@@ -718,6 +718,9 @@ export async function accountBrowserRoute(c: Ctx) {
     const next = remaining.find(account => account.id === browser.preferred) ?? remaining[0];
     if (next) setCookie(c,cookieName(runtime,'account'),next.id,cookieOptions(runtime,SESSION_SECONDS));
     else clearCookie(c,'account');
+    if (!leaving.length && !remaining.length && runtime.config.cloudflareAccess && hasCloudflareAccessToken(c.req.raw.headers)) {
+      return c.json({ success: true, accounts: [], active: null, redirect: '/cdn-cgi/access/logout' });
+    }
     return c.json({success:true, accounts:[...new Set(remaining.map(account => account.id))], active:next?.id ?? null});
   }
   if (path === '/api/auth/get-session' && c.req.method === 'GET') return c.json(await accountSessionUser(runtime,c.req.raw.headers));

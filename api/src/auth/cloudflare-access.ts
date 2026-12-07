@@ -11,6 +11,11 @@ const JWKS_REFRESH_COOLDOWN_MS = 30_000;
 type JwkEntry = JsonWebKey & { kid?: string };
 const jwksCache = new Map<string, { keys: JwkEntry[]; fetchedAt: number }>();
 
+/** Clears the in-process Cloudflare Access JWKS cache (for test isolation). */
+export function clearCloudflareAccessJwksCache(): void {
+  jwksCache.clear();
+}
+
 function readSingleCookie(headers: Headers, name: string): string | null {
   const found = headers.get('cookie')?.split(';').map(part => part.trim()).filter(part => part.startsWith(`${name}=`)) ?? [];
   return found.length === 1 ? found[0]!.slice(name.length + 1) : null;
@@ -58,7 +63,11 @@ function rejectJwt(reason: string): null {
   return null;
 }
 
-/** Verifies an RS256 Cloudflare Access JWT against the team's JWKS endpoint. */
+/**
+ * Verifies an RS256 Cloudflare Access JWT against the team's JWKS endpoint.
+ * Admission is enforced by the Cloudflare Access policy for `CF_ACCESS_AUD`, and identity
+ * linking uses `(issuer, sub)` only (never email addresses).
+ */
 export async function verifyCloudflareAccessJwt(
   cfg: NonNullable<Config['cloudflareAccess']>,
   token: string,
@@ -84,7 +93,6 @@ export async function verifyCloudflareAccessJwt(
   const parsedEmail = verifiedEmail.safeParse(payload.email);
   if (!parsedEmail.success) return rejectJwt('bad_email');
   const email = parsedEmail.data.toLowerCase();
-  if (cfg.allowedEmails.length > 0 && !cfg.allowedEmails.includes(email)) return rejectJwt('email_not_allowed');
 
   try {
     let keys = await fetchAccessKeys(cfg.issuer, false);
