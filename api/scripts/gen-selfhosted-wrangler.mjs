@@ -31,7 +31,6 @@ const vars = {
 
 if (e.CF_ACCESS_TEAM_DOMAIN) vars.CF_ACCESS_TEAM_DOMAIN = e.CF_ACCESS_TEAM_DOMAIN;
 if (e.CF_ACCESS_AUD) vars.CF_ACCESS_AUD = e.CF_ACCESS_AUD;
-if (e.CF_ACCESS_ALLOWED_EMAILS) vars.CF_ACCESS_ALLOWED_EMAILS = e.CF_ACCESS_ALLOWED_EMAILS;
 
 const config = {
   $schema: './node_modules/wrangler/config-schema.json',

@@ -294,7 +294,7 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
     return c.json(row.box, 200);
   });
   app.openapi(createRoute({
-    ...meta, method: 'patch', path: item, operationId: 'updateInbox', summary: 'Rename an inbox, change its expiry, or toggle sending',
+    ...meta, method: 'patch', path: item, operationId: 'updateInbox', summary: 'Update an inbox',
     description: 'Only supplied fields change. expiresAt may be between now and 30 days after creation; deleteAfter moves with it, keeping the grace period. send.enabled toggles sending and replies on persistent and expiring inboxes (sandbox inboxes cannot send).',
     request: { params, body: json(z.object({ name: z.string().max(200).optional(), metadata: metadata.optional(), expiresAt: z.iso.datetime().optional(), send: z.object({ enabled: z.boolean() }).strict().optional() }).strict()) },
     responses: { 200: response(Inbox), ...errors },

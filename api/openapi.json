@@ -60570,7 +60570,7 @@
           }
         ],
         "operationId": "updateInbox",
-        "summary": "Rename an inbox, change its expiry, or toggle sending",
+        "summary": "Update an inbox",
         "description": "Only supplied fields change. expiresAt may be between now and 30 days after creation; deleteAfter moves with it, keeping the grace period. send.enabled toggles sending and replies on persistent and expiring inboxes (sandbox inboxes cannot send).",
         "parameters": [
           {
