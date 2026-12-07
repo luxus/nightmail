@@ -69,10 +69,10 @@ function initRuntimeDeps() {
   return Promise.all([
     import('pg'), import('drizzle-orm/node-postgres'), import('drizzle-orm/sql'),
     import('./config.js'), import('./adapters/storage.js'),
-    import('./core/jobs.js'), import('./core/errors.js'), import('./core/http.js'), import('./log.js'),
+    import('./core/jobs.js'), import('./core/errors.js'), import('./core/http.js'), import('./core/ses.js'), import('./log.js'),
     import('./adapters/browser-rendering.js'), import('./adapters/public-image.js'), import('./adapters/feedback-queue.js'),
-  ]).then(([{ Pool }, { drizzle }, { sql }, { CONFIG_KEYS, loadConfig }, { r2Storage }, { followDueJobs, jobConcurrency, WAKE_SCHEDULE_KEY }, errors, http, logging, { browserImageRenderer }, { publicImageImporter }, { feedbackSink, settleFeedbackBatch, legacyFeedbackCutover, workWake, batchFirstDeliveryLag, metricsEffectiveLagMs }]) => ({
-    Pool, drizzle, sql, CONFIG_KEYS, loadConfig, r2Storage, followDueJobs, jobConcurrency, WAKE_SCHEDULE_KEY, core: { ...errors, ...http, ...logging }, browserImageRenderer, publicImageImporter, feedbackSink, settleFeedbackBatch, legacyFeedbackCutover, workWake, batchFirstDeliveryLag, metricsEffectiveLagMs,
+  ]).then(([{ Pool }, { drizzle }, { sql }, { CONFIG_KEYS, loadConfig }, { r2Storage }, { followDueJobs, jobConcurrency, WAKE_SCHEDULE_KEY }, errors, http, { emailBindingOf }, logging, { browserImageRenderer }, { publicImageImporter }, { feedbackSink, settleFeedbackBatch, legacyFeedbackCutover, workWake, batchFirstDeliveryLag, metricsEffectiveLagMs }]) => ({
+    Pool, drizzle, sql, CONFIG_KEYS, loadConfig, r2Storage, followDueJobs, jobConcurrency, WAKE_SCHEDULE_KEY, emailBindingOf, core: { ...errors, ...http, ...logging }, browserImageRenderer, publicImageImporter, feedbackSink, settleFeedbackBatch, legacyFeedbackCutover, workWake, batchFirstDeliveryLag, metricsEffectiveLagMs,
   }));
 }
 async function toModuleLoadError(error: unknown): Promise<never> {
@@ -178,7 +178,7 @@ const queueName = (env: Env, key: 'FEEDBACK_QUEUE_NAME' | 'FEEDBACK_PRIORITY_QUE
  *  outbound connections a Worker invocation may open. */
 const poolSize = (concurrency: number) => Math.min(6, concurrency + 2);
 async function withRuntime<T>(env: Env, work: (runtime: Runtime) => Promise<T>, max = 1, ctx?: ExecutionContext): Promise<T> {
-  const { Pool, drizzle, sql, CONFIG_KEYS, loadConfig, r2Storage, jobConcurrency, WAKE_SCHEDULE_KEY, core, browserImageRenderer, publicImageImporter, feedbackSink, workWake } = await loadRuntimeDeps();
+  const { Pool, drizzle, sql, CONFIG_KEYS, loadConfig, r2Storage, jobConcurrency, WAKE_SCHEDULE_KEY, emailBindingOf, core, browserImageRenderer, publicImageImporter, feedbackSink, workWake } = await loadRuntimeDeps();
   // Optional Worker variable, default two active jobs; six matches the platform's
   // simultaneous outbound-connection ceiling while the shared SES gate limits rate.
   const concurrency = jobConcurrency('JOB_CONCURRENCY' in env ? env.JOB_CONCURRENCY : undefined, 6);
@@ -206,7 +206,7 @@ async function withRuntime<T>(env: Env, work: (runtime: Runtime) => Promise<T>, 
   const rooms = env.CAMPAIGN_ROOMS;
   try {
     const notify = workWake(env.WAKE_QUEUE, concurrency);
-    return await work({ db, storage: r2Storage(env.ATTACHMENTS), config, mailR2: env.MAIL && { bucket:env.MAIL,name:setting(env,'MAIL_BUCKET')!,write:setting(env,'MAIL_STORE')==='r2' }, jwksCacheScope: env.HYPERDRIVE,
+    return await work({ db, storage: r2Storage(env.ATTACHMENTS), config, cloudflareEmail: emailBindingOf(env), mailR2: env.MAIL && { bucket:env.MAIL,name:setting(env,'MAIL_BUCKET')!,write:setting(env,'MAIL_STORE')==='r2' }, jwksCacheScope: env.HYPERDRIVE,
       allowSnsCertMiss: async peer => (await env.SNS_CERT_MISSES.limit({key: `bane:sns-miss:${await core.digest(peer)}`})).success,
       allowMalformedSns: async peer => (await env.ADMISSION.limit({key:`bane:sns-malformed:${await core.digest(peer)}`})).success,
       // Weighted so a peer's 20 failed SNS verifications a minute spend the limiter's 6,000 (ses/sns-ingress.ts SnsFailureBudget).
@@ -639,5 +639,58 @@ export default {
       // Last, as it can take minutes: retention of the sent-side tables (elected every 15 minutes).
       try { await (await core.wrapModuleLoad(() => import('./core/maintenance.js'))).retentionTick(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'RETENTION_TICK_FAILED' }); }
     }, poolSize(concurrency));
+  },
+  async email(message, env, ctx) {
+    const { core } = await loadRuntimeDeps();
+    stampLogs(env, core);
+    const [{ ingestCloudflareEmail, MAX_CLOUDFLARE_INBOUND_BYTES, readBoundedStream }, { reserveMemory, runInMemoryScope }] = await Promise.all([
+      core.wrapModuleLoad(() => import('./mailbox/ingest/cloudflare.js')),
+      core.wrapModuleLoad(() => import('./core/isolate-memory.js')),
+    ]);
+    if (typeof message.rawSize === 'number' && message.rawSize > MAX_CLOUDFLARE_INBOUND_BYTES) {
+      message.setReject('Message exceeds maximum size of 40 MiB.');
+      return;
+    }
+    const outcome = await withRuntime(env, async runtime => {
+      if (runtime.config.multiTenant || runtime.config.mailProvider !== 'cloudflare') {
+        return { status: 'rejected' as const, workspaceId: null, messageId: null, recipients: [message.to], rejectReason: 'Cloudflare Email Routing is disabled on this deployment.' };
+      }
+      const hasRawSize = typeof message.rawSize === 'number' && Number.isSafeInteger(message.rawSize) && message.rawSize > 0;
+      const reserveBytes = hasRawSize ? Math.min(message.rawSize, MAX_CLOUDFLARE_INBOUND_BYTES) : MAX_CLOUDFLARE_INBOUND_BYTES;
+      const lease = await reserveMemory(reserveBytes, { route: 'cloudflare.worker-email' });
+      try {
+        // ForwardableEmailMessage.raw is a single-use ReadableStream; enforce 40 MiB cap and verify isolate memory on any growth past rawSize.
+        let raw: Uint8Array;
+        try {
+          raw = await readBoundedStream(
+            message.raw,
+            MAX_CLOUDFLARE_INBOUND_BYTES,
+            undefined,
+            hasRawSize ? reserveBytes : undefined,
+            false,
+            hasRawSize ? bytes => lease.tryResize(bytes) : undefined,
+          );
+        } catch (error) {
+          if (error instanceof core.ApiError && error.status === 413) {
+            return { status: 'rejected' as const, workspaceId: null, messageId: null, recipients: [message.to], rejectReason: 'Message exceeds maximum size of 40 MiB.' };
+          }
+          throw error;
+        }
+        if (raw.byteLength < reserveBytes) lease.shrink(Math.max(1, raw.byteLength));
+        return await runInMemoryScope(Math.max(1, raw.byteLength), () => ingestCloudflareEmail(runtime, {
+          envelopeFrom: message.from,
+          envelopeTo: [message.to],
+          raw,
+        }), () => lease.touch());
+      } finally {
+        lease.release();
+      }
+    }, 1, ctx);
+    if (outcome.status === 'rejected') {
+      message.setReject(outcome.rejectReason ?? 'Message rejected.');
+    } else if (outcome.status === 'unmatched') {
+      message.setReject('Recipient domain is not configured for inbound receiving.');
+    }
+    if (typeof ctx?.waitUntil === 'function') ctx.waitUntil(flushDueCounters(env, ctx));
   },
 } satisfies ExportedHandler<Env>;

@@ -21758,6 +21758,15 @@
                     "simulated": {
                       "type": "boolean"
                     },
+                    "mailProvider": {
+                      "type": "string",
+                      "enum": [
+                        "ses",
+                        "cloudflare",
+                        "simulated"
+                      ],
+                      "description": "Active outbound mail provider for this deployment (ses, cloudflare, or simulated)."
+                    },
                     "email": {
                       "type": [
                         "string",
@@ -21980,6 +21989,7 @@
                     "role",
                     "multiTenant",
                     "simulated",
+                    "mailProvider",
                     "email",
                     "name",
                     "permissions",

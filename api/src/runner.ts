@@ -20,10 +20,12 @@ import { syncOutboundMessages } from './mailbox/send.js';
 import { scheduleHoldRelease } from './mailbox/ingest/staging.js';
 import { queueStartupDiscovery } from './ses/regions.js';
 import { ApiError, logError } from './core/errors.js';
+import { assertCloudflareConfigured, isCloudflareMail } from './core/ses.js';
 import { log, setLogContext } from './log.js';
 setLogContext({ service: 'runner', deploy: process.env.DEPLOY_SHA });
 try {
   const { runtime, jobWake, close } = nodeRuntime(process.env);
+  if (isCloudflareMail(runtime)) assertCloudflareConfigured(runtime);
   const concurrency = jobConcurrency(process.env.JOB_CONCURRENCY);
   let stopped = false; let lastCleanup = 0; let lastOutboundSync = 0; let lastRecovery = 0;
   let sharedSetup: Promise<void> | undefined, lastSharedSetup = 0;

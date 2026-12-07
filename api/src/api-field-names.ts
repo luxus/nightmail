@@ -483,6 +483,7 @@ export const API_FIELD_NAMES: readonly string[] = [
   "mailFrom",
   "mailFromDomain",
   "mailFromStatus",
+  "mailProvider",
   "mailServers",
   "mailType",
   "mailboxMessageId",

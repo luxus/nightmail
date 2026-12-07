@@ -18,7 +18,7 @@ import { actorJson, admission, admitted, type Admitted, type Refused } from '../
 import { claimReceives, connectionReady, poolReceives } from '../core/states.js';
 import { mailAttachments, mailboxAddresses, mailboxDomains, mailboxes, mailboxMessages, mailMessages, mailThreads, type MailAddress, type SendLimits } from '../db/mailbox.js';
 import { recordEvents, mailboxEventCtes } from './events.js';
-import { hostedMailBucket, isS3Bucket, mailKey, readMailBytes, sentMailKey, withMailObjects } from './objects.js';
+import { boundMailBucket, hostedMailBucket, isS3Bucket, mailKey, readMailBytes, sentMailKey, withMailObjects } from './objects.js';
 import { readableMailboxKey } from './setup.js';
 import { attachToMailboxes, htmlToPlain, messageIdList, normalizeSubject, permanentMailbox, replyOnlyInbox, sesMessageId, snippetOf, type Scope } from './store.js';
 import type { SendRequest } from '../sending/schemas.js';
@@ -293,7 +293,7 @@ async function mailboxRequests(runtime: Runtime, db: DbExecutor, message: Outgoi
   const bucket=runtime.config.multiTenant ? sql`(SELECT CASE c.kind WHEN 'shared' THEN ${hostedSentBucket ? sql`${hostedSentBucket}::text` : sql`p.inbound_bucket`} ELSE r.bucket END FROM provider_connections c
       LEFT JOIN provider_pool_regions p ON p.region=c.region AND p.aws_account_id=c.aws_account_id
       LEFT JOIN mailbox_regions r ON r.region=c.region AND r.workspace_id=c.workspace_id AND r.account_id=c.aws_account_id
-      WHERE c.workspace_id=d.workspace_id AND c.region=d.region AND ${connectionReady(sql`c`)})` : sql`(SELECT r.bucket FROM mailbox_regions r WHERE r.region=d.region AND r.workspace_id=d.workspace_id)`;
+      WHERE c.workspace_id=d.workspace_id AND c.region=d.region AND ${connectionReady(sql`c`)})` : runtime.config.mailProvider === 'cloudflare' ? sql`coalesce((SELECT r.bucket FROM mailbox_regions r WHERE r.region=d.region AND r.workspace_id=d.workspace_id), ${(boundMailBucket(runtime) ?? 'local:')}::text)` : sql`(SELECT r.bucket FROM mailbox_regions r WHERE r.region=d.region AND r.workspace_id=d.workspace_id)`;
   const hosted=runtime.config.multiTenant;
   const sendRegion=hosted ? sql`coalesce(pin.region,d.region)` : sql`d.region`;
   const archive=hosted ? sql`CASE WHEN pin.name IS NULL THEN ${bucket} WHEN pin.inbound_bucket IS NOT NULL THEN coalesce(${hostedSentBucket}::text,pin.inbound_bucket) END` : bucket;
@@ -489,13 +489,14 @@ export function assertReplyable(original: MessageRow, to: string[], allowAutomat
 export const replySubject = (subject: string) => `Re: ${normalizeSubject(subject) || '(no subject)'}`.slice(0, 998);
 
 /** Mailbox sync can lag provider acceptance. Never put a Nightmail ID on the wire or silently send an unthreaded follow-up. */
-export async function replyParentId(db: DbExecutor, original: MessageRow) {
+export async function replyParentId(db: DbExecutor, original: MessageRow, mailProvider: 'ses' | 'cloudflare' = 'ses') {
   if (original.messageId && wireId(original.messageId, 'In-Reply-To')) return original.messageId;
   // Inbound mail is allowed to omit Message-ID; never invent one that the recipient cannot match.
   if (original.direction !== 'outbound') return null;
   if (original.sendingEmailId) {
-    const [sent] = await db.select({ providerId: emails.providerId, region: emails.region }).from(emails).where(and(eq(emails.id, original.sendingEmailId), eq(emails.workspaceId, original.workspaceId)));
-    if (sent?.providerId) return sesMessageId(sent.providerId, sent.region);
+    const [sent] = await db.select({ providerId: emails.providerId, region: emails.region, fromAddress: emails.from }).from(emails).where(and(eq(emails.id, original.sendingEmailId), eq(emails.workspaceId, original.workspaceId)));
+    const fallbackHost = mailProvider === 'cloudflare' ? (sent?.fromAddress.split('@')[1]?.toLowerCase() || 'cloudflare-email.net') : undefined;
+    if (sent?.providerId) return sesMessageId(sent.providerId, sent.region, fallbackHost);
   }
   throw new ApiError(409, 'REPLY_TARGET_NOT_ACCEPTED', 'The original outbound email has no provider Message-ID. Wait for acceptance or reply to an earlier received message.');
 }
@@ -583,9 +584,9 @@ export function safeForwardHtml(html: string): string | null {
 /** Copies delivery status and the SES Message-ID from the sending pipeline onto outbound mailbox messages and emits events. Every minute. */
 export async function syncOutboundMessages(runtime: Runtime, limit = 500) {
   const result=await runtime.db.execute<{n:number;queued:number;scanned:number}>(sql`WITH dirty AS (DELETE FROM mail_outbound_sync WHERE id IN (SELECT id FROM mail_outbound_sync ORDER BY due,id LIMIT ${limit} FOR UPDATE SKIP LOCKED) RETURNING id), batch AS MATERIALIZED (
-    SELECT m.id,m.status AS previous,e.status,e.provider_id,e.error_code,e.suppression_reason,e.region FROM mail_messages m JOIN sending_emails e ON e.id=m.sending_email_id AND e.workspace_id=m.workspace_id
+    SELECT m.id,m.status AS previous,e.status,e.provider_id,e.error_code,e.suppression_reason,e.region,e.from_address FROM mail_messages m JOIN sending_emails e ON e.id=m.sending_email_id AND e.workspace_id=m.workspace_id
     JOIN dirty ON dirty.id=m.id WHERE m.direction='outbound' AND m.status IN ('queued','attempting','accepted','sent','delayed','acceptance_unknown') AND (e.status<>m.status OR (e.provider_id IS NOT NULL AND m.message_id IS NULL)) ORDER BY m.id FOR UPDATE OF m
-  ), changed AS (UPDATE mail_messages m SET status=b.status,error_code=b.error_code,suppression_reason=b.suppression_reason,message_id=coalesce(m.message_id,b.provider_id||'@'||CASE b.region WHEN 'us-east-1' THEN 'email' ELSE b.region END||'.amazonses.com'),ses_message_id=coalesce(m.ses_message_id,b.provider_id),updated_at=now() FROM batch b WHERE m.id=b.id RETURNING m.*,b.previous
+  ), changed AS (UPDATE mail_messages m SET status=b.status,error_code=b.error_code,suppression_reason=b.suppression_reason,message_id=coalesce(m.message_id,CASE WHEN b.provider_id IS NULL THEN NULL WHEN strpos(b.provider_id,'@')>0 THEN btrim(b.provider_id,'<> ') WHEN ${runtime.config.mailProvider === 'cloudflare'} THEN b.provider_id||'@'||coalesce(nullif(lower(split_part(b.from_address,'@',2)),''),'cloudflare-email.net') ELSE b.provider_id||'@'||CASE b.region WHEN 'us-east-1' THEN 'email' ELSE b.region END||'.amazonses.com' END),ses_message_id=coalesce(m.ses_message_id,b.provider_id),updated_at=now() FROM batch b WHERE m.id=b.id RETURNING m.*,b.previous
   ), ids AS (INSERT INTO mail_message_ids(workspace_id,message_id,mail_message_id,thread_id) SELECT workspace_id,message_id,id,thread_id FROM changed WHERE message_id IS NOT NULL ON CONFLICT DO NOTHING
   ), updates AS (SELECT c.*,e.type,e.ord FROM changed c CROSS JOIN LATERAL (VALUES
     (CASE WHEN previous IN ('queued','attempting','acceptance_unknown') AND status IN ('delivered','bounced','complained') THEN 'message.sent' END,1),

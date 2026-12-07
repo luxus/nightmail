@@ -8399,6 +8399,10 @@ export type GetCurrentIdentityResponses = {
         role: 'owner' | 'admin' | 'member' | null;
         multiTenant: boolean;
         simulated: boolean;
+        /**
+         * Active outbound mail provider for this deployment (ses, cloudflare, or simulated).
+         */
+        mailProvider: 'ses' | 'cloudflare' | 'simulated';
         email: string | null;
         name: string | null;
         permissions: Array<'read' | 'send' | 'manage'>;

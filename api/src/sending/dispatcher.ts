@@ -14,6 +14,7 @@ import { SEND_LIMITS } from './limits.js';
 import { SesBodyError } from '../ses/body.js';
 import { withMemory, sendReservation } from '../core/isolate-memory.js';
 import { type GateState, type Prepared, type Outcome, jittered, THROTTLE_MS, THROTTLE_MAX_MS, type Pacing, type Mail, type Trace, txReadyAt, mktReadyAt, reserve, brake, OUTAGE_MAX_MS, OUTAGE_MS, type Leased, type Owner, observeQuota, ensureQuota, QUOTA_STALE_MS, QUOTA_RETRY_MS, dailyRemaining, STORAGE_MS, STORAGE_MAX_MS, requeued, CLAIM_BUSY_MS, MAX_PRE_SEND_MS, shardRate, marketingShardRate, shardLeaseSize, loadDispatchTransport, initialGate } from './quota.js';
+import { isCloudflareEmailError } from '../adapters/cloudflare-email.js';
 import { type SendUnit, type BulkPlan, sendUnits, bulkKey, bulkRequest, emailTags, trackingOverrides, BULK_MAX_ENTRIES, BULK_REFUSED_MS } from './bulk.js';
 import { redactDenial, type DeferredStream, type CampaignRef, batchAttachments, prepareMail, HeldForScreen, rejectPreflight, recordOutcomes, interleaveByOwner, claimGroup, originDecisions, deferBurst, finishSettledCampaigns, type Allowance, MAX_ENVELOPE, leaseDue } from './claim.js';
 
@@ -63,10 +64,11 @@ function accountPaused(mail: Mail): Outcome {
   if (Date.now()>=expires) return pauseExpired(mail, true);
   return {mail,type:'provider_throttled',errorCode:'SES_ACCOUNT_SENDING_PAUSED',data:{code:'SES_ACCOUNT_SENDING_PAUSED',retryable:true},requeueAt:new Date(Math.min(expires,Date.now()+300000)).toISOString()};
 }
-const dailyExhausted = (mail: Mail): Outcome => ({ mail, type: 'provider_throttled', errorCode: 'SES_DAILY_QUOTA_EXHAUSTED', data: { code: 'SES_DAILY_QUOTA_EXHAUSTED', retryable: true } });
-function throttled(item: Prepared): Outcome {
+const isDailyQuotaCode = (code: string | undefined) => code === 'SES_DAILY_QUOTA_EXHAUSTED' || code === 'CLOUDFLARE_DAILY_QUOTA_EXHAUSTED';
+const dailyExhausted = (mail: Mail, code = 'SES_DAILY_QUOTA_EXHAUSTED', extra: Record<string, unknown> = {}): Outcome => ({ mail, type: 'provider_throttled', errorCode: code, data: { code, retryable: true, ...extra } });
+function throttled(item: Prepared, code = 'SES_THROTTLED', extra: Record<string, unknown> = {}): Outcome {
   const wait = jittered(THROTTLE_MS * 2 ** Math.min(item.rateRetries, 10), THROTTLE_MAX_MS);
-  return { mail: item.mail, type: 'provider_throttled', errorCode: 'SES_THROTTLED', data: { code: 'SES_THROTTLED', retryable: true, attempt: item.rateRetries + 1 }, requeueAt: new Date(Date.now() + wait).toISOString() };
+  return { mail: item.mail, type: 'provider_throttled', errorCode: code, data: { code, retryable: true, attempt: item.rateRetries + 1, ...extra }, requeueAt: new Date(Date.now() + wait).toISOString() };
 }
 // SES refused a bulk call, or one of its entries, for a reason a SendEmail of the same message might not share (the
 // IAM policy, the template): SES sent nothing, so the email goes back to the queue and its next attempt is a SendEmail,
@@ -114,6 +116,9 @@ function providerFailure(runtime: Runtime, item: Prepared, error: unknown, bulk 
 async function sendOne(runtime: Runtime, item: Prepared): Promise<Outcome> {
   const s = item.snapshot, mail = item.mail;
   if (Date.now()>=pauseExpiry(mail)) return pauseExpired(mail, false);
+  if (runtime.config.mailProvider === 'cloudflare' && (s.kind === 'marketing' || s.bulk || Boolean(mail.campaignId))) {
+    return { mail, type: 'reject', errorCode: 'CLOUDFLARE_TRANSACTIONAL_ONLY', data: { code: 'CLOUDFLARE_TRANSACTIONAL_ONLY', providerCalled: false, retryable: false } };
+  }
   const request: SendEmailCommandInput = { FromEmailAddress: formattedSender(s.from, s.fromName), Destination: { ToAddresses: s.to, CcAddresses: s.cc, BccAddresses: s.bcc }, ReplyToAddresses: s.replyTo,
     ConfigurationSetName: runtime.config.configurationSets[s.kind], EmailTags: emailTags(item), ConfigurationOverrides: trackingOverrides(item),
     ...(item.owner.tenantName ? { TenantName: item.owner.tenantName } : {}), Content: item.content,
@@ -125,6 +130,18 @@ async function sendOne(runtime: Runtime, item: Prepared): Promise<Outcome> {
     return { mail, type: 'accepted', providerId: result.MessageId, data: {} };
   } catch (error) {
     if (error instanceof ModuleLoadError) throw error;
+    if (isCloudflareEmailError(error)) {
+      if (error.classification === 'provider_throttled') {
+        if (error.errorCode === 'CLOUDFLARE_CREDENTIALS_INVALID' || error.errorCode === 'CLOUDFLARE_CREDENTIALS_MISSING') {
+          const backoff = Math.min(300_000, 5000 * 2 ** Math.min(6, mail.dispatchVersion));
+          return { mail, type: 'provider_throttled', errorCode: error.errorCode, data: { code: error.errorCode, retryable: true, ...error.diagnostics }, requeueAt: new Date(Date.now() + backoff).toISOString() };
+        }
+        return throttled(item, error.errorCode, error.diagnostics);
+      }
+      if (error.classification === 'daily_quota_exhausted') return dailyExhausted(mail, error.errorCode, error.diagnostics);
+      if (error.classification === 'reject') return { mail, type: 'reject', errorCode: error.errorCode, data: { code: error.errorCode, retryable: false, ...error.diagnostics } };
+      return { mail, type: 'acceptance_unknown', errorCode: error.errorCode, data: { code: error.errorCode, retryable: false, ...error.diagnostics } };
+    }
     // The request body could not be written: thrown before the request handler, so SES never saw this message.
     if (error instanceof SesBodyError) return { mail, type: 'reject', errorCode: 'SES_REQUEST_UNBUILT', data: { code: 'SES_REQUEST_UNBUILT', providerCalled: false, retryable: false } };
     return providerFailure(runtime, item, error);
@@ -256,7 +273,7 @@ function pacedSender(gate: GateState, options: DispatcherOptions, pacing: Pacing
         const accountPause = (o: Outcome) => o.errorCode==='SES_ACCOUNT_SENDING_PAUSED' || (o.errorCode==='SES_ACCOUNT_PAUSE_EXPIRED' && !!o.data.providerCalled);
         const paused = outcomes.some(accountPause);
         for (const outcome of [...outcomes].sort((x, y) => Number(y.type === 'accepted') - Number(x.type === 'accepted'))) {
-          if (outcome.type === 'provider_throttled' && outcome.errorCode !== 'SES_DAILY_QUOTA_EXHAUSTED') brake(gate, s.kind);
+          if (outcome.type === 'provider_throttled' && !isDailyQuotaCode(outcome.errorCode)) brake(gate, s.kind);
           if (outcome.type === 'accepted') delete gate.outageStreak;
           // Every ambiguous answer (no response, 5xx, or success without a MessageId) opens it; the specific code stays in the
           // event data. Calls already in flight when SES went quiet share one window; only a failed probe doubles the next.
@@ -270,9 +287,20 @@ function pacedSender(gate: GateState, options: DispatcherOptions, pacing: Pacing
             gate.accountPauseAt=Date.now();gate.brakeUntil=gate.nextAllowedAt=Math.max(gate.nextAllowedAt,gate.accountPauseAt+300000);
             counters.paceRetryAt=gate.nextAllowedAt;
           } else if (outcome.data.providerCalled!==false && !paused) delete gate.accountPauseAt;
-          if (outcome.errorCode === 'SES_DAILY_QUOTA_EXHAUSTED') {
+          if (outcome.type === 'accepted') {
+            delete gate.dailyBlockStreak;
+          }
+          if (isDailyQuotaCode(outcome.errorCode)) {
             const period = Math.max(options.accountId ? 1000 : 0, options.quotaRefreshMs ?? QUOTA_REFRESH_MS);
-            gate.refreshAt = gate.dailyBlockedUntil = Math.ceil(Math.max(Date.now() + period, gate.refreshAt ?? 0, gate.dailyBlockedUntil ?? 0));
+            // Cloudflare's limits endpoint exposes no sent_last_24h usage counter, so back off daily quota denials
+            // (5 min -> 15 min -> 60 min) instead of blasting every 60s.
+            let waitMs = period;
+            if (outcome.errorCode === 'CLOUDFLARE_DAILY_QUOTA_EXHAUSTED') {
+              const streak = gate.dailyBlockStreak ?? 0;
+              waitMs = Math.min(3_600_000, 300_000 * 3 ** Math.min(2, streak));
+              if ((gate.dailyBlockedUntil ?? 0) <= Date.now()) gate.dailyBlockStreak = streak + 1;
+            }
+            gate.refreshAt = gate.dailyBlockedUntil = Math.ceil(Math.max(Date.now() + waitMs, gate.refreshAt ?? 0, gate.dailyBlockedUntil ?? 0));
             outcome.requeueAt = new Date(gate.dailyBlockedUntil).toISOString(); counters.quotaRetryAt = gate.dailyBlockedUntil;
           }
           // Refused bulk mail goes again as SendEmail in a moment: the run says when, so an idle shard wakes for it. A whole call
@@ -468,7 +496,7 @@ async function recordBatch(base: Runtime,lane: Lane,outcomes: Outcome[]) {
   await lane.phase('record', () => recordOutcomes(base,outcomes));
   for (const outcome of outcomes) {
     logEmail(lane, outcome.mail, outcome.trace, outcome.type === 'dispatch_deferred' ? 'deferred' : outcome.type, outcome.errorCode ?? (typeof outcome.data.code === 'string' ? outcome.data.code : undefined));
-    if(outcome.type==='acceptance_unknown' || outcome.type==='provider_throttled' || outcome.errorCode==='SES_TENANT_SENDING_PAUSED') log(outcome.type==='acceptance_unknown' || outcome.errorCode==='SES_ACCOUNT_SENDING_PAUSED' || outcome.errorCode==='SES_CREDENTIALS_INVALID' ? 'error' : 'warn',{code:outcome.errorCode,region:outcome.mail.region,stream:outcome.mail.snapshot.kind});
+    if(outcome.type==='acceptance_unknown' || outcome.type==='provider_throttled' || outcome.errorCode==='SES_TENANT_SENDING_PAUSED') log(outcome.type==='acceptance_unknown' || outcome.errorCode==='SES_ACCOUNT_SENDING_PAUSED' || outcome.errorCode==='SES_CREDENTIALS_INVALID' || outcome.errorCode==='CLOUDFLARE_CREDENTIALS_INVALID' || outcome.errorCode==='CLOUDFLARE_CREDENTIALS_MISSING' ? 'error' : 'warn',{code:outcome.errorCode,region:outcome.mail.region,stream:outcome.mail.snapshot.kind});
     if (outcome.type === 'accepted') lane.counters.sent++; else if (requeued(outcome)) lane.counters.deferred++; else lane.counters.skipped++;
     if (outcome.mail.campaignId && !requeued(outcome)) lane.finishing.set(outcome.mail.campaignId, { workspace_id: outcome.mail.workspaceId, campaign_id: outcome.mail.campaignId });
   }

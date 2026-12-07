@@ -750,9 +750,14 @@ export async function recoverMailReceipts(runtime: Runtime,continuation=false) {
   // queue; mail_ingest_admit (205) applies the same rule to the jobs the backlog drain and hold release queue for it.
   // A pending receipt is one whose message is not stored for its recipients: ingest stores and settles in one statement.
   // recovery_attempts still counts every sweep, because migration 164's fence lets the sweep fail a receipt only with it.
+  // Cloudflare Email Routing owns SMTP retries and has no S3 staging object; expire stale cf-* pending receipts directly
+  // instead of queueing SES mailbox.ingest jobs against AWS S3. Use MAILBOX_RECOVERY_EXHAUSTED + incremented
+  // recovery_attempts so migration 164's mail_receipt_settle_fence trigger allows the row to settle and unblocks candidate GC.
+  await runtime.db.execute(sql`UPDATE mail_receipts SET status='failed', error='MAILBOX_RECOVERY_EXHAUSTED', processed_at=now(), last_recovered_at=now(), recovery_attempts=recovery_attempts+1
+    WHERE status='pending' AND ses_message_id LIKE 'cf-%' AND coalesce(last_recovered_at, created_at) < now() - interval '30 minutes'`);
   const result=await runtime.db.execute<{n:number}>(sql`WITH due AS (SELECT r.workspace_id,r.ses_message_id,EXISTS(SELECT FROM jobs j WHERE ${jobFor} AND j.attempts>=${MAX_ATTEMPTS} AND (j.status='failed' OR (j.status='running' AND j.lease_until<now()))) AS exhausted,
       r.created_at>now()-${INGEST_OUTAGE_MS/1000}*interval '1 second' AS young,r.created_at<now()-interval '1 hour' AS seasoned
-    FROM mail_receipts r WHERE r.status='pending' AND coalesce(r.last_recovered_at,r.created_at)<now()-interval '30 minutes'
+    FROM mail_receipts r WHERE r.status='pending' AND r.ses_message_id NOT LIKE 'cf-%' AND coalesce(r.last_recovered_at,r.created_at)<now()-interval '30 minutes'
     AND NOT EXISTS (SELECT 1 FROM jobs j WHERE ${jobFor} AND (j.status='pending' OR (j.status='running' AND (j.lease_until>=now() OR j.attempts<${MAX_ATTEMPTS}))))
     ORDER BY coalesce(r.last_recovered_at,r.created_at),r.workspace_id,r.ses_message_id LIMIT 100 FOR UPDATE OF r SKIP LOCKED), recovered AS (
     UPDATE mail_receipts r SET recovery_attempts=r.recovery_attempts+1,last_recovered_at=now(),status=CASE WHEN d.young THEN 'pending' ELSE 'failed' END,
