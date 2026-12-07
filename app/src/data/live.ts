@@ -105,6 +105,7 @@ const sessionHintKey = 'nightmail.session'
 export function rememberSession(signedIn: boolean) { try { localStorage.setItem(sessionHintKey, signedIn ? 'in' : 'out') } catch { /* The tab can still know its account. */ } }
 export function sessionLikely() {
   try {
+    if (typeof document !== 'undefined' && /(?:^|;\s*)CF_Authorization=[^;\s]/.test(document.cookie)) return true
     const hint = localStorage.getItem(sessionHintKey)
     return hint === 'in' || (hint === null && (localStorage.getItem('nightmail.dashboard-ready') !== null || sessionStorage.getItem(accountStorageKey) !== null))
   } catch { return selectedAccount() !== null }
