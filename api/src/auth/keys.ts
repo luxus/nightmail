@@ -3,6 +3,7 @@ import { and, eq, gt, isNull, sql, type SQL } from 'drizzle-orm';
 import type { MiddlewareHandler } from 'hono';
 import { ApiError, denied, requiredOf, errors, wrapModuleLoad } from '../core/errors.js';
 import { actor, agentTokenMintRefusal, keyAdminRefusal, senderDomainAllowed } from '../core/access.js';
+import { hasCloudflareAccessToken } from './cloudflare-access.js';
 import { digest, hasSessionCookie, id, IdParams, isoTime, json, PageQuery, page, randomSecret, response, security, timed } from '../core/http.js';
 import { waitForPollTick, withOuterRequest } from '../core/types.js';
 import type { Actor, App, AppEnv, Ctx, DbExecutor, MailboxAccess, RequestOrigin, Runtime } from '../core/types.js';
@@ -297,10 +298,10 @@ export const authenticate: MiddlewareHandler<AppEnv> = async (c, next) => {
     }
     c.set('actor', await bearerActor(c, token));
   } else {
-    if (!c.env.config.accountClient) {
+    if (!c.env.config.accountClient && !c.env.config.cloudflareAccess) {
       throw new ApiError(503, 'AUTH_NOT_CONFIGURED', 'Dashboard sign-in is not configured for this deployment.');
     }
-    if (!hasSessionCookie(c.req.raw.headers)) throw new ApiError(401, 'AUTH_REQUIRED', 'Sign in or supply a bearer API key.');
+    if (!hasSessionCookie(c.req.raw.headers) && !(c.env.config.cloudflareAccess && hasCloudflareAccessToken(c.req.raw.headers))) throw new ApiError(401, 'AUTH_REQUIRED', 'Sign in or supply a bearer API key.');
     const { getDashboardActor, migrateLegacyCookies, requireDashboardOrigin, settleDefaultAccount } = await wrapModuleLoad(() => import('./dashboard-session.js'));
     // A background continuation for a private Logs view must not choose a workspace on the user's behalf.
     // It uses the same session, expiry, membership and role resolver without the preference write.
