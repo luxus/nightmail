@@ -11,7 +11,7 @@ export const accountApi = {
   list: (signal?: AbortSignal, connection?: string) => request<AccountList>(`/api/auth/accounts${connection ? `?connection=${encodeURIComponent(connection)}` : ''}`, { signal }),
   // The browser's default account: what a new tab, or a link opened outside the dashboard, acts as.
   makeDefault: (account: string) => request<{ account: string }>('/api/auth/accounts/switch', { method: 'POST', body: { account } }),
-  signOut: (input: { account?: string; all?: true }) => request<{ success: true; accounts: string[]; active: string | null }>('/api/auth/sign-out', { method: 'POST', body: input }),
+  signOut: (input: { account?: string; all?: true }) => request<{ success: true; accounts: string[]; active: string | null; redirect?: string }>('/api/auth/sign-out', { method: 'POST', body: input }),
   // select: the account service shows its account chooser (Add account), and Nightmail learns only the account picked.
   signIn: async (callbackURL: string, select: boolean) => {
     const { url } = await request<{ url: string }>('/api/auth/sign-in/account', { method: 'POST', body: { callbackURL, ...(select ? { prompt: 'select_account' } : {}) } })
