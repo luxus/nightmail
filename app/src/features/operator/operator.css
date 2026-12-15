@@ -419,3 +419,4 @@ button.glass-event__link { width: 100%; border: 0; background: none; font: inher
   .ui-button.op-export { flex: none; width: var(--control-height); padding: 0; }
   .ui-button.op-export > span { display: none; }
 }
+.op-feedback-body { white-space: pre-wrap; overflow-wrap: anywhere; }

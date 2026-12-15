@@ -189,6 +189,21 @@ const why = ({ reason, ticketRef }: OperatorWhy) => ({ reason: reason.trim(), ..
 const evidence = ({ cluster, note, ticketRef }: AbuseEvidence) => ({ evidence: { cluster, note: note.trim() }, ...ticketRef?.trim() ? { ticketRef: ticketRef.trim() } : {} })
 const write = (path: string, method: 'POST' | 'PUT', body: unknown, guard: OperatorGuard) => request<OperatorReceipt>(`${base}${path}`, { method, body, idempotencyKey: guard.idempotencyKey, ifMatch: guard.ifMatch })
 
+export interface SelfHostedFeedbackItem {
+  id: string
+  ticketId: string | null
+  subject: string | null
+  message: string
+  note: string | null
+  filedBy: string | null
+  credential: string
+  credentialId: string
+  operation: string | null
+  requestId: string | null
+  createdAt: string
+  resolvedAt: string | null
+}
+
 export const operatorApi = {
   queue: async (input: { step?: StandingStep; q?: string }, signal?: AbortSignal) => (await request<{ data: OperatorQueueItem[] }>(`${base}/workspaces${query({ step: input.step, q: input.q?.trim(), limit: 200 })}`, { signal })).data,
   workspace: (workspaceId: string, signal?: AbortSignal) => request<OperatorWorkspace>(`${base}/workspaces/${id(workspaceId)}`, { signal }),
@@ -245,4 +260,6 @@ export const operatorApi = {
   /** Free (not billed): the workspace's own flag, or a person's (every workspace they own, bound to their sign-in). */
   workspaceFree: (workspaceId: string, input: FreeInput, guard: OperatorGuard) => request(`${base}/billing/${id(workspaceId)}/free`, { method: 'PUT', body: { free: input.free, ...input.free && input.until ? { until: input.until } : {}, ...why(input) }, idempotencyKey: guard.idempotencyKey }),
   personFree: (userId: string, input: FreeInput, guard: OperatorGuard) => request(`${base}/billing/people/${id(userId)}/free`, { method: 'PUT', body: { free: input.free, ...input.free && input.until ? { until: input.until } : {}, ...why(input) }, idempotencyKey: guard.idempotencyKey }),
+  selfHostedFeedback: async (signal?: AbortSignal) => (await request<{ data: SelfHostedFeedbackItem[] }>(`${base}/feedback`, { signal })).data,
+  resolveSelfHostedFeedback: (conversationId: string, resolved: boolean) => request<{ id: string; resolvedAt: string | null }>(`${base}/feedback/${id(conversationId)}/resolve`, { method: 'POST', body: { resolved } }),
 }

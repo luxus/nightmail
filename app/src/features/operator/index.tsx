@@ -2,7 +2,7 @@ import { useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router'
 import { Plus } from 'lucide-react'
 import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Button, Checkbox, ControlSkeleton, DataTable, Dialog, DropdownMenu, EmptyState, ErrorState, Field, Input, PageHeader, SectionHeader, Select, SkeletonText, StatusBadge, Switch, Textarea, useToast, type Column, type MenuItem, type Tone, MutationError } from '../../components/ui'
+import { Button, Checkbox, ControlSkeleton, DataTable, Dialog, DropdownMenu, EmptyState, ErrorState, Field, Input, PageHeader, SectionHeader, Select, SkeletonText, StatusBadge, Switch, Tabs, Textarea, useToast, type Column, type MenuItem, type Tone, MutationError } from '../../components/ui'
 import { PrivateAddress } from '../../components/PrivateAddress'
 import { useSession } from '../../data/context'
 import { ApiError, type SenderScoreFactor, type StandingReason, type StandingStep } from '../../data/types'
@@ -15,6 +15,7 @@ import { actionColumnDefs, ActionsTrigger, dailyLimitError, campaignColumnDefs, 
 import { OperatorFrame } from './frame'
 import { useDebounced } from '../../lib/pagination'
 import { AbuseView } from './abuse'
+import { SelfHostedFeedbackView } from './feedback'
 import { HealthView } from './health'
 import { At, InfiniteMore, reasonCheck, StepBadge, useShown, when } from './shared'
 import { columnDef } from '../../lib/columns'
@@ -35,8 +36,18 @@ export function OperatorPage() {
   const role = useOperatorRole()
   const [params, setParams] = useSearchParams()
   const view = operatorView(params.toString()), tab = operatorTab(view), identity = useSession()?.identity
-  // A self-hosted installation has no operator area: this address is its Health page, for anyone signed in.
-  if (!role && identity && identity.multiTenant !== true) return <><PageHeader title="Health" /><div className="op-page"><HealthView /></div></>
+  // A self-hosted installation has no operator area: this address is its Health and Feedback views, for anyone signed in.
+  if (!role && identity && identity.multiTenant !== true) {
+    const selfTab = params.get('view') === 'feedback' ? 'feedback' : 'health'
+    return <>
+      <PageHeader title={selfTab === 'feedback' ? 'Feedback' : 'Health'} />
+      <div className="op-page">
+        <Tabs value={selfTab} label="Operator views" items={[{ value: 'health', label: 'Health' }, { value: 'feedback', label: 'Feedback' }]}
+          onValueChange={value => setParams(previous => { const next = new URLSearchParams(previous); if (value === 'health') next.delete('view'); else next.set('view', value); return next }, { replace: true })} />
+        {selfTab === 'feedback' ? <SelfHostedFeedbackView /> : <HealthView />}
+      </div>
+    </>
+  }
   if (!role) return <NotFound />
   const setView = (value: string) => setParams(previous => { const next = new URLSearchParams(previous); next.delete('band'); next.delete('show'); if (value === 'queue') next.delete('view'); else next.set('view', value); return next }, { replace: true })
   return <OperatorFrame current={tab}>

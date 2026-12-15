@@ -167,11 +167,12 @@ export function AgentInboxPage() {
 function EditInboxDialog({ inbox, open, onOpenChange }: { inbox: Inbox; open: boolean; onOpenChange: (open: boolean) => void }) {
   const [name, setName] = useState(inbox.name ?? '')
   const [extend, setExtend] = useState('')
+  const [sendEnabled, setSendEnabled] = useState(inbox.send.enabled)
   const limit = Date.parse(inbox.createdAt) + 30 * DAY, expires = Date.parse(inbox.expiresAt)
   const untilOf = (value: string) => value === 'max' ? limit : Math.min(limit, Math.max(Date.now(), expires) + Number(value) * 1000)
   const until = extend === '' ? null : new Date(untilOf(extend))
-  const save = useApiMutation((_api, body: { name?: string; expiresAt?: string }) => request(`/v1/inboxes/${encodeURIComponent(inbox.id)}`, { method: 'PATCH', body }), 'Inbox updated', false, invalidate.agentInboxes, inbox.id)
-  useEffect(() => { if (open) { save.reset(); setName(inbox.name ?? ''); setExtend('') } }, [open]) // eslint-disable-line react-hooks/exhaustive-deps
+  const save = useApiMutation((_api, body: { name?: string; expiresAt?: string; send?: { enabled: boolean } }) => request(`/v1/inboxes/${encodeURIComponent(inbox.id)}`, { method: 'PATCH', body }), 'Inbox updated', false, invalidate.agentInboxes, inbox.id)
+  useEffect(() => { if (open) { save.reset(); setName(inbox.name ?? ''); setExtend(''); setSendEnabled(inbox.send.enabled) } }, [open]) // eslint-disable-line react-hooks/exhaustive-deps
   // An expired inbox can still be kept longer during its hold day: updateInbox takes any expiry up to the limit.
   const canExtend = inbox.status !== 'deleting' && limit - 60_000 > Math.max(Date.now(), expires)
   // Each choice is the day it receives until and the day it and its mail are deleted, one later; the last is as long as
@@ -181,7 +182,7 @@ function EditInboxDialog({ inbox, open, onOpenChange }: { inbox: Inbox; open: bo
     : [choice('', expires, inbox.status === 'expired' ? 'Expired' : 'Until'), ...(canExtend ? ['86400', '604800', 'max'].map(value => choice(value, untilOf(value))) : [])].filter((option, i, all) => all.findIndex(other => other.label.split(',')[0] === option.label.split(',')[0]) === i)
   async function submit(event: FormEvent) {
     event.preventDefault()
-    try { await save.mutateAsync({ ...(name.trim() !== (inbox.name ?? '') ? { name: name.trim() } : {}), ...(until ? { expiresAt: until.toISOString() } : {}) }); onOpenChange(false) } catch { /* Shown in the form. */ }
+    try { await save.mutateAsync({ ...(name.trim() !== (inbox.name ?? '') ? { name: name.trim() } : {}), ...(until ? { expiresAt: until.toISOString() } : {}), ...(inbox.type !== 'sandbox' && sendEnabled !== inbox.send.enabled ? { send: { enabled: sendEnabled } } : {}) }); onOpenChange(false) } catch { /* Shown in the form. */ }
   }
   return <Dialog open={open} onOpenChange={next => { if (!save.isPending) onOpenChange(next) }} title="Edit agent inbox" footer={<><Button disabled={save.isPending} onClick={() => onOpenChange(false)}>Cancel</Button><Button variant="primary" type="submit" form="agent-inbox-edit" loading={save.isPending}>Save</Button></>}>
     <form id="agent-inbox-edit" className="stack" onSubmit={submit} noValidate>
@@ -190,6 +191,7 @@ function EditInboxDialog({ inbox, open, onOpenChange }: { inbox: Inbox; open: bo
       <Field label="Receives mail" htmlFor="agent-inbox-edit-extend" error={fieldError(save.error, 'expiresAt')}>
         <Select id="agent-inbox-edit-extend" value={extend} onValueChange={setExtend} disabled={save.isPending || !canExtend} options={options} />
       </Field>
+      {inbox.type !== 'sandbox' && <Checkbox checked={sendEnabled} onCheckedChange={setSendEnabled} disabled={save.isPending} label={inbox.type === 'persistent' ? 'Allow sending and replies' : 'Allow replies to senders'} />}
     </form>
   </Dialog>
 }
@@ -239,7 +241,7 @@ function InboxDetail({ id }: { id: string }) {
   const codes = (messages.data?.data ?? []).some(m => m.extract.codes.length > 0)
   return <div className="stack inbound-stack">
     <PageHeader title={b ? <PrivateAddress value={b.address} /> : <SkeletonText width={260} lineHeight={28} />} backTo={route} actions={b && <>
-      {b.type === 'ephemeral' && <ButtonLink to={`/receiving/inbox?address=${encodeURIComponent(b.id)}`}>Open in inbox</ButtonLink>}
+      {b.type !== 'sandbox' && <ButtonLink to={`/receiving/inbox?address=${encodeURIComponent(b.id)}`}>Open in inbox</ButtonLink>}
       {canAdminister && b.status !== 'deleting' && <Button onClick={() => setEditing(true)}>Edit</Button>}
       {canAdminister && b.status==='active' && <ConnectAgentButton inboxId={id} />}
       {canAdminister && b.status !== 'deleting' && <Button variant="danger" onClick={() => setConfirmDelete(true)}>Delete</Button>}
@@ -254,7 +256,7 @@ function InboxDetail({ id }: { id: string }) {
         <div><dt>Deleted after</dt><dd>{b.deleteAfter ? date(b.deleteAfter) : 'Never'}</dd></div>
         <div><dt>Delivered</dt><dd>{number(b.usage.messages - b.usage.held)} of {number(b.limits.messages)}{b.usage.unread > 0 && <span className="muted"> · {number(b.usage.unread)} unread</span>}</dd></div>
         <div><dt>Stored</dt><dd>{fileSize(b.usage.bytes)} of {fileSize(b.limits.bytes)}</dd></div>
-        <div><dt>Replies</dt><dd>{b.type === 'sandbox' ? 'Never (sandbox)' : b.send.enabled ? 'To senders only' : 'Off'}</dd></div>
+        <div><dt>Replies</dt><dd>{b.type === 'sandbox' ? 'Never (sandbox)' : b.send.enabled ? (b.type === 'persistent' ? 'On' : 'To senders only') : 'Off'}</dd></div>
       </dl>
       {b.status === 'deleting' && <Alert tone="info">This inbox was deleted. Its address no longer receives mail, and its messages are erased within the hour.</Alert>}
       {b.status === 'expired' && <Alert tone="info">This inbox expired. New mail is still stored but held until it is erased on {date(b.deleteAfter)}.</Alert>}

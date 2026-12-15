@@ -24915,6 +24915,9 @@ export type UpdateInboxData = {
             [key: string]: unknown;
         };
         expiresAt?: string;
+        send?: {
+            enabled: boolean;
+        };
     };
     path: {
         id: string;
