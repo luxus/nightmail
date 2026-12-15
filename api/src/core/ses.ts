@@ -1,7 +1,7 @@
 import type { SESv2Client } from '@aws-sdk/client-sesv2';
 import type { ReadyConnection } from '../ses/byo/credentials.js';
 import { addSesBodySplice } from '../ses/body.js';
-import type { Runtime } from './types.js';
+import type { ActiveMailProvider, Runtime } from './types.js';
 import { ApiError, lazyModule, wrapModuleLoad } from './errors.js';
 
 export function region(runtime: Runtime, value: string) {
@@ -11,8 +11,36 @@ export function region(runtime: Runtime, value: string) {
 // Runtime identities are invocation-local in Workers; never reuse an I/O client
 // across requests. Node drains also receive a fresh resolved runtime.
 const sesClients = new WeakMap<Runtime, Map<string, SESv2Client>>();
-export const isSimulatedSes = (runtime: Runtime) => !runtime.config.liveEnabled || !runtime.config.aws;
-export function assertSesConfigured(runtime: Runtime) {
+type ProviderRuntime = Pick<Runtime, 'config' | 'cloudflareEmail'>;
+export const emailBindingOf = (env: unknown): Runtime['cloudflareEmail'] => {
+  const candidate = (env as { EMAIL?: { send?: unknown } } | null | undefined)?.EMAIL;
+  return candidate && typeof candidate.send === 'function' ? candidate as Runtime['cloudflareEmail'] : undefined;
+};
+export const hasCloudflareSendTransport = (runtime: ProviderRuntime) =>
+  Boolean(runtime.cloudflareEmail) || Boolean(runtime.config.cloudflare?.accountId && runtime.config.cloudflare?.apiToken);
+export function activeMailProvider(runtime: ProviderRuntime): ActiveMailProvider {
+  if (runtime.config.mailProvider === 'cloudflare') {
+    return hasCloudflareSendTransport(runtime) || runtime.config.liveEnabled ? 'cloudflare' : 'simulated';
+  }
+  return runtime.config.liveEnabled && runtime.config.aws ? 'ses' : 'simulated';
+}
+export const isCloudflareMail = (runtime: ProviderRuntime) => activeMailProvider(runtime) === 'cloudflare';
+export const isCloudflareLive = (runtime: ProviderRuntime) =>
+  runtime.config.mailProvider === 'cloudflare' && hasCloudflareSendTransport(runtime);
+export const isSimulatedSes = (runtime: ProviderRuntime) => activeMailProvider(runtime) === 'simulated';
+export function assertCloudflareConfigured(runtime: ProviderRuntime) {
+  if (!isCloudflareLive(runtime)) {
+    throw new ApiError(
+      503,
+      'CLOUDFLARE_EMAIL_NOT_CONFIGURED',
+      'Set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_EMAIL_API_TOKEN (or bind env.EMAIL on Workers) for live MAIL_PROVIDER=cloudflare.',
+    );
+  }
+}
+export function assertSesConfigured(runtime: ProviderRuntime) {
+  if (runtime.config.mailProvider === 'cloudflare') {
+    throw new ApiError(503, 'SES_NOT_CONFIGURED', 'Amazon SES operations are disabled when MAIL_PROVIDER=cloudflare.');
+  }
   if (isSimulatedSes(runtime)) throw new ApiError(503, 'SES_NOT_CONFIGURED', 'Live SES access is disabled or AWS credentials are missing.');
 }
 export function assertSharedAccount(runtime: Runtime, row: Pick<ReadyConnection, 'kind' | 'aws_account_id'>) {

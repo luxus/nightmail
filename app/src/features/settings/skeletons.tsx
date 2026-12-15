@@ -131,6 +131,18 @@ export function SesSendingSkeleton({ regionId }: { regionId: string }) {
   </LoadingRegion>
 }
 
+export function CloudflareEmailSkeleton() {
+  return <LoadingRegion label="Loading Cloudflare Email" className="settings-loading-body">
+    <section id="sending" className="section stack settings-group">
+      <SectionHeader title="Cloudflare Email" actions={<ControlSkeleton width={132} />} />
+      <dl className="settings-facts">
+        {['Provider', 'Outbound', 'Inbound'].map(name => <div key={name}><dt>{name}</dt><dd><SkeletonText width={180} /></dd></div>)}
+      </dl>
+      <SkeletonText width="82%" />
+    </section>
+  </LoadingRegion>
+}
+
 // Members and invitations as they will be, so the section holds its place while the two lists load.
 export function TeamSkeleton() {
   return <LoadingRegion label="Loading members" className="settings-loading-body">
@@ -214,7 +226,7 @@ function HostedSettingsSkeleton() {
 
 export function SettingsRouteSkeleton({ kind, isNew = false }: { kind: 'keys' | 'domains' | 'domain' | 'settings' | 'mcp' | 'webhook'; isNew?: boolean }) {
   const { regionId } = useRegion()
-  const { multiTenant } = useWorkspaceAccess()
+  const { multiTenant, cloudflareMail } = useWorkspaceAccess()
   if (kind === 'domain') return <DomainDetailSkeleton />
   // A new webhook's page keeps the settings list beside its column, as its sections do (a saved webhook's page keeps the
   // full width its delivery history needs).
@@ -223,7 +235,7 @@ export function SettingsRouteSkeleton({ kind, isNew = false }: { kind: 'keys' | 
   // A connected agent's page (mcp-approval.tsx) as it loads: its title and its account row to come.
   if (kind === 'mcp') return <SettingsSubPage section="account"><LoadingRegion className="stack mcp-approval" label="Loading connected agent"><PageHeader title="Connected agent" backTo="/settings#account" /><SectionHeader title="Account" /><div className="settings-rows"><div className="settings-row"><Skeleton width={220} height={20} /></div></div></LoadingRegion></SettingsSubPage>
   if (kind === 'settings' && multiTenant) return <HostedSettingsSkeleton />
-  if (kind === 'settings') return <LoadingRegion className="stack settings-ses settings-page" label="Loading settings"><PageHeader title="Settings" />{!multiTenant && <><SesSendingSkeleton regionId={regionId} /><WorkspaceFormSkeleton /></>}</LoadingRegion>
+  if (kind === 'settings') return <LoadingRegion className="stack settings-ses settings-page" label="Loading settings"><PageHeader title="Settings" />{!multiTenant && <>{!cloudflareMail && <SesSendingSkeleton regionId={regionId} />}<WorkspaceFormSkeleton /></>}</LoadingRegion>
   if (kind === 'keys') return <LoadingRegion className="stack" label="Loading API keys"><PageHeader title="API keys" actions={<Button variant="primary" disabled>Create key</Button>} /><div className="keys-sections"><section className="section stack"><div className="data-toolbar keys-toolbar"><Tabs label="Type" value="all" onValueChange={() => {}} disabled items={keyTypes.filter(item => item.value !== 'app')} /><div className="keys-inactive"><Checkbox label="Show inactive" checked={false} onCheckedChange={() => {}} disabled /></div></div><TableSkeleton className="keys-table ui-table--two-line" columns={settingsColumns.keys} rows={3} /></section></div></LoadingRegion>
-  return <LoadingRegion className="stack" label="Loading domains"><PageHeader title="Domains" actions={<ControlSkeleton width="calc(10ch + 26px)" />} /><TableSkeleton className="domains-table" columns={domainColumns(multiTenant)} rows={3} /></LoadingRegion>
+  return <LoadingRegion className="stack" label="Loading domains"><PageHeader title="Domains" actions={<ControlSkeleton width="calc(10ch + 26px)" />} /><TableSkeleton className="domains-table" columns={domainColumns(multiTenant || cloudflareMail)} rows={3} /></LoadingRegion>
 }

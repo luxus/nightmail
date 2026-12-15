@@ -165,7 +165,7 @@ const provision: JobHandler = async (runtime, payload, job) => {
 };
 // Startup schedules only read-only discovery. Concurrent worker starts reuse active jobs.
 export async function queueStartupDiscovery(runtime: Runtime): Promise<number> {
-  if (isSimulatedSes(runtime) || runtime.config.multiTenant) return 0;
+  if (isSimulatedSes(runtime) || runtime.config.multiTenant || runtime.config.mailProvider === 'cloudflare') return 0;
   const fingerprint = await credentialFingerprint(runtime.config), target = discoveryTarget(runtime.config);
   return runtime.db.transaction(async tx => {
     const settings = await getRegionSettings(tx, runtime.config.workspaceId, 'update');
@@ -183,7 +183,7 @@ export async function queueStartupDiscovery(runtime: Runtime): Promise<number> {
   });
 }
 const discover: JobHandler = async (runtime, payload, job) => {
-  if (runtime.config.multiTenant) return;
+  if (runtime.config.multiTenant || runtime.config.mailProvider === 'cloudflare') return;
   const parsed = Params.safeParse(payload);
   if (!parsed.success || job.workspaceId !== runtime.config.workspaceId) throw new ApiError(500, 'JOB_PAYLOAD_INVALID', 'Invalid SES discovery job.');
   if (payload.credentialsFingerprint !== await credentialFingerprint(runtime.config) || payload.publicUrl !== discoveryTarget(runtime.config)) throw new ApiError(409, 'AWS_CONNECTION_CHANGED', 'Discovery connection settings changed.');

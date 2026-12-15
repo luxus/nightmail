@@ -95,7 +95,12 @@ export function zoneLines(records: DnsRecord[]) {
 export type RecordRow = { record: DnsRecord; purpose: string; status: { label: string; tone: Tone; detail?: string }; actions?: MenuItem[] }
 const purposeLabel = (record: DnsRecord) => {
   const purpose = purposeOf(record)
-  return purpose === 'sending' ? record.type === 'CNAME' ? 'DKIM' : 'Ownership' : purpose === 'mail_from' ? record.type === 'MX' ? 'MAIL FROM' : 'SPF' : purpose === 'dmarc' ? 'DMARC' : purpose === 'links' ? 'Links' : 'Receiving'
+  if (purpose === 'sending') {
+    if (record.type === 'CNAME' || record.name.includes('._domainkey.')) return 'DKIM'
+    if (record.type === 'TXT' && /^v=spf1(?:\s|$)/i.test(record.value)) return 'SPF'
+    return 'Ownership'
+  }
+  return purpose === 'mail_from' ? record.type === 'MX' ? 'MAIL FROM' : 'SPF' : purpose === 'dmarc' ? 'DMARC' : purpose === 'links' ? 'Links' : 'Receiving'
 }
 export const recordRow = (record: DnsRecord, status?: RecordRow['status']): RecordRow => ({ record, purpose: purposeLabel(record), status: status ?? (record.status === 'verified' ? { label: 'Verified', tone: 'success', detail: record.note } : { label: 'Pending', tone: 'warning', detail: record.note }) })
 

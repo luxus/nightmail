@@ -8,6 +8,7 @@ import { id, digest } from '../core/http.js';
 import type { Actor, Runtime, DbExecutor, JobHandler, Ctx } from '../core/types.js';
 import { ApiError, denied, wrapModuleLoad } from '../core/errors.js';
 import { isSimulatedSes } from '../core/ses.js';
+import { cloudflareTransactionalOnlyError } from '../adapters/cloudflare-email.js';
 import { retryDatabaseFailures, wakeWebhooks, JobDeferred } from '../core/jobs.js';
 import { campaignReserved, terminalColumns, terminalEvents, cancelCampaign, retireCampaignRun, launchCampaign, queueCampaignRun } from '../core/states.js';
 import { type SendScope, lockSendScope } from '../sending/scope.js';
@@ -94,6 +95,7 @@ export function backgroundFailure(error: unknown) {
 // the launch: the admission, the review, the reserve and the state change. The capture stays in this transaction, so
 // the frozen list is one snapshot and a launch that fails or is cancelled before it commits leaves nothing behind.
 export async function launch(runtime: Runtime, db: DbExecutor, a: Actor, campaignId: string, input: { revision: number; scheduledAt?: string; pacing?: z.infer<typeof Pacing>; consent?: z.infer<typeof ConsentConfirmation>; confirmRequiredNotice?: true; senderId?: string }, requestId: string | undefined, c: Ctx) {
+  if (runtime.config.mailProvider === 'cloudflare') throw cloudflareTransactionalOnlyError();
   // A campaign launch is one job that must start now; ask the response path for an uncoalesced scheduler wake.
   a.wakeJobs = Math.max(a.wakeJobs ?? 0, 12);
   if (input.scheduledAt && (Date.parse(input.scheduledAt) <= Date.now() || Date.parse(input.scheduledAt) > Date.now() + 365 * 86400000)) throw new ApiError(422, 'INVALID_SCHEDULE', 'Schedule between now and one year from now.');
