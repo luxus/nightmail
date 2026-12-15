@@ -208,6 +208,8 @@ export interface Config {
    *  reach (`target`, a name in that zone) and the token that edits its custom hostnames. `workspaces` (Hosted,
    *  NIGHTMAIL_LINK_HOST_WORKSPACES): the only workspaces they are for, none when empty; absent (self-hosted), every one. */
   linkHosts?: { zoneId: string; token: string; target: string; workspaces?: readonly string[] };
+  mailProvider: MailProvider;
+  cloudflare?: { accountId?: string; apiToken?: string; inboundSecret?: string };
   sesFeedbackUrl?: string;
   regions: string[];
   liveEnabled: boolean;
@@ -235,8 +237,14 @@ export interface PublicImage { data: Uint8Array; contentType: 'image/png' | 'ima
 export type FeedbackItem = { region: string; topicArn: string; messageId: string; message: Record<string, unknown>; topicKind?:'byo'|'shared'; mac?: string };
 /** Per-request Worker database wall times (integer ms, numbers only) logged on requests >= 3 s. */
 export type DbTiming = { totalMs: number; connectMs: number; firstMs?: number; calls: number };
+export type MailProvider = 'ses' | 'cloudflare';
+export type ActiveMailProvider = 'ses' | 'cloudflare' | 'simulated';
+export interface CloudflareEmailBinding {
+  send(message: unknown): Promise<{ messageId: string }>;
+}
 export interface Runtime {
   mailR2?: { bucket: R2Bucket; name: string; write: boolean };
+  cloudflareEmail?: CloudflareEmailBinding;
   db: Database; storage: Storage; config: Config;
   /** Per-request Worker pool timing snapshot relative to a `performance.now()` start timestamp. */
   dbTiming?: (since: number) => DbTiming;

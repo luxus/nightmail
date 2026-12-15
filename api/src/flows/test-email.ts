@@ -10,6 +10,7 @@ import { createRoute, z } from '@hono/zod-openapi';
 import type { App } from '../core/types.js';
 import { actor } from '../core/access.js';
 import { ApiError, errors } from '../core/errors.js';
+import { cloudflareTransactionalOnlyError } from '../adapters/cloudflare-email.js';
 import { IdParams, json, response, security } from '../core/http.js';
 import { IdempotencyHeaders } from '../core/idempotency.js';
 import { admitCampaignTest } from '../campaigns/views.js';
@@ -39,6 +40,7 @@ export function registerFlowTestEmail(app: App) {
     description: `Send one step's email from a flow's draft to one address, as a test: rendered from the template's published copy with the sample's values (fallbacks where it has none), transactional, without tracking or List-Unsubscribe headers, its footer showing a placeholder Unsubscribe link and the postal address. Gated as a campaign test is: only to an address the workspace owns (422 TEST_RECIPIENT_NOT_OWNED), at most ${CAMPAIGN_TESTS.perHour} tests a clock hour shared with campaign tests (429 CAMPAIGN_TEST_LIMIT), screened and metered. Touches no contact and enrolls nobody.`,
     // Its key is kept (a campaign test's expires with its email log: maintenance.ts SEND_PATH, whose partial indexes would need rebuilding).
     request: { params: IdParams, headers: IdempotencyHeaders, body: json(TestEmailInput) }, responses: { 202: response(TestEmailReceipt, 'Queued'), ...errors } }), async c => {
+    if (c.env.config.mailProvider === 'cloudflare') throw cloudflareTransactionalOnlyError();
     const a = actor(c, 'send'), input = c.req.valid('json'), flowId = c.req.valid('param').id;
     // With its key claimed, judge the draft, render the step, take the test budget and admit it, as testCampaign does.
     const receipt = await claimedSend(sendCall(c), a, { flowId, input }, async () => {

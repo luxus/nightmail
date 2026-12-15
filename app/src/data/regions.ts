@@ -9,6 +9,8 @@ export const regionJobActive = (entry?: RegionCatalogEntry) => entry?.discoveryS
 
 export function useRegionAccess() {
   const session = useSession()
+  const isCloudflare = session?.identity?.mailProvider === 'cloudflare'
+  if (isCloudflare) return { canManage: false, canDiscover: false, autoDiscover: false }
   const permissions = session?.identity?.permissions ?? []
   const canManage = permissions.includes('manage')
   const canDiscover = canManage || permissions.includes('read')

@@ -12,6 +12,8 @@ import { submittedHeaders } from '../sending/custom-headers.js';
 import { stripBlindRecipients, submissionParties } from '../mailbox/mime.js';
 import { envelopeParts } from '../mailbox/send.js';
 import { sealedPassthrough, submittedFile, type Submitted } from './submit.js';
+import { bulkFlags } from '../sending/hosted-sending.js';
+import { cloudflareTransactionalOnlyError, hasCloudflareBulkEvidence } from '../adapters/cloudflare-email.js';
 import { SEND_LIMITS } from '../sending/limits.js';
 import { parseSubmission, sealedMime } from './submission-mime.js';
 
@@ -87,6 +89,11 @@ export async function relaySubmit(c: Ctx, p: Submitted) {
   checkBudget(c, key.used, key.max_requests);
   if (!sender || !senders || !key.owned || senders.some(a => !senderDomainAllowed(key.domains, a.split('@')[1]!)))
     throw new ApiError(403, 'SENDER_NOT_OWNED', 'Send from an address this key may use.');
+  if (rt.config.mailProvider === 'cloudflare') {
+    const rawHeaders = m.headers.map(h => ({ name: h.originalKey, value: h.value }));
+    const [rawBulk] = bulkFlags([{ kind: 'transactional', to, cc, bcc, subject: m.subject || '(no subject)', text: m.text, html: m.html, headers: rawHeaders }]);
+    if (rawBulk || hasCloudflareBulkEvidence({ to, cc, bcc, headers: rawHeaders })) throw cloudflareTransactionalOnlyError();
+  }
   const sealed = sealedMime(raw);
   // A key for every domain sends from what admission allows its From. Signed or encrypted mail goes out as written, its
   // Sender included, so that Sender must be on the From's own host: admission checks no other (a subdomain can be another
